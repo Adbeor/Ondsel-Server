@@ -9,7 +9,7 @@ import {ModelObject3D, ModelObjectType} from '../model/object.js';
 import { GetFileExtension } from '../utils/fileutils.js';
 import { ArrayBufferToUtf8String } from '../utils/bufferutils.js';
 import { Property, PropertyGroup, PropertyType } from '../model/property.js';
-import { readShapeAppearance, intToRgba } from './utils.js';
+import { readShapeAppearance, intToRgba, healMeshHoles } from './utils.js';
 
 import * as fflate from 'fflate';
 import { OBJ_COLOR } from '@/threejs/libs/constants';
@@ -36,22 +36,74 @@ class FreeCadObject
         this.properties = null;
         this.childs = [];
         this.parent = null;
+        this.linkedObjectName = null;
+        this.overrideMaterial = false;
+        this.isGroupContainer = false;
+        this.shapeAppearanceColor = null;
+        this.shapeColor = null;
+        this.shapeMaterialColor = null;
+        this.materialList = null;
+        this.transparency = 0;
+    }
+
+    IsContainerObject ()
+    {
+        const containerTypes = [
+            'Assembly::AssemblyObject',
+            'Assembly::JointGroup',
+            'Part::Compound',
+            'Part::Compound2',
+            'Part::CompoundFilter',
+            'App::LinkGroup',
+            'App::Part',
+            'App::DocumentObjectGroup',
+            'App::GeometryPython'
+        ];
+        return containerTypes.includes(this.type) || this.isGroupContainer;
+    }
+
+    IsLinkObject ()
+    {
+        if (this.IsContainerObject()) {
+            return false;
+        }
+        return this.type === 'App::Link' || this.type === 'Assembly::AssemblyLink' || this.type === 'App::LinkElement' || this.type === 'App::LinkPython';
+    }
+
+    IsEffectiveVisible ()
+    {
+        if (this.parent) {
+            return this.parent.IsEffectiveVisible();
+        }
+        return this.isVisible;
     }
 
     IsConvertible ()
     {
-        if (this.type === 'Assembly::AssemblyObject') {
-          return false;
-        }
-        if (this.fileName === null || this.fileContent === null) {
+        // Container objects with children must be rendered as hierarchical THREE.Groups, not monolithic shapes
+        if (this.IsContainerObject() && this.childs.length > 0) {
             return false;
         }
-        if (!this.isVisible) {
+        // Link objects are rendered as instances of their linked target
+        if (this.IsLinkObject()) {
+            return false;
+        }
+        // PartDesign features (Pad, Pocket, Hole, etc.) are internal modeling steps of a Body and must not be rendered separately
+        if (this.type.startsWith('PartDesign::') && this.type !== 'PartDesign::Body') {
+            return false;
+        }
+        if (this.parent && this.parent.type === 'PartDesign::Body') {
+            return false;
+        }
+        if (this.fileName === null || this.fileContent === null || this.fileContent.length === 0 || this.fileContent.byteLength === 0) {
+            return false;
+        }
+        if (!this.IsEffectiveVisible() && this.inLinkCount === 0) {
             return false;
         }
 
         if (this.inLinkCount > 0) {
-          return !!(this.parent && this.parent.IsAssemblyObject());
+            return true;
         }
         return true;
     }
@@ -60,7 +112,10 @@ class FreeCadObject
       if (this.color) {
         return this.color;
       }
-
+      if (this.parent && this.parent.GetColor) {
+        const parentColor = this.parent.GetColor();
+        if (parentColor) return parentColor;
+      }
       return new THREE.Color(OBJ_COLOR);
 
     }
@@ -112,13 +167,19 @@ class FreeCadDocument
         if (name === 'PropertyBag') {
             return true;
         }
-        if (type === 'Assembly::AssemblyObject') {
+        if (type === 'Assembly::AssemblyObject' || type === 'Assembly::JointGroup' || type === 'Assembly::AssemblyLink') {
           return true;
         }
         if (type === 'Image::ImagePlane') {
           return true;
         }
-        if (!type.startsWith ('Part::') && !type.startsWith ('PartDesign::')) {
+        if (type.startsWith ('App::Link') || type === 'App::Part' || type === 'App::DocumentObjectGroup' || type === 'App::GeometryPython') {
+            return true;
+        }
+        if (type === 'PartDesign::Body') {
+            return true;
+        }
+        if (!type.startsWith ('Part::')) {
             return false;
         }
         if (type.indexOf ('Part2D') !== -1) {
@@ -257,16 +318,37 @@ class FreeCadDocument
                     } else if (propertyName === 'Visible') {
                       let isVisibleString = this.GetFirstChildValue(propertyElement, 'Bool', 'value');
                       object.isVisible = (isVisibleString === 'true');
-                    } else if (propertyName === 'Group' && propertyType === 'App::PropertyLinkList' && object.type === 'Assembly::AssemblyObject') {
-                      for (let linkElement of propertyElement.getElementsByTagName ('Link')) {
-                        let linkElementName = linkElement.getAttribute('value');
-                        if (this.objectNames.includes(linkElementName)) {
-                          const childObject = this.objectData.get(linkElementName);
-                          object.childs.push(childObject);
-                          childObject.parent = object;
+                    } else if (propertyType === 'App::PropertyLinkList' && ['Group', 'Links', 'ElementList'].includes(propertyName)) {
+                      const linkElements = propertyElement.getElementsByTagName ('Link');
+                      if (linkElements.length > 0 || object.IsContainerObject()) {
+                        object.isGroupContainer = true;
+                        for (let linkElement of linkElements) {
+                          let linkElementName = linkElement.getAttribute('value');
+                          if (this.objectData.has(linkElementName)) {
+                            const childObject = this.objectData.get(linkElementName);
+                            if (!object.childs.includes(childObject)) {
+                              object.childs.push(childObject);
+                            }
+                            childObject.parent = object;
+                          }
                         }
                       }
-
+                    } else if (['App::PropertyLink', 'App::PropertyXLink'].includes(propertyType) && ['LinkedObject', 'Base'].includes(propertyName)) {
+                      let linkElementName = null;
+                      let xLinkElement = propertyElement.getElementsByTagName('XLink')[0];
+                      if (xLinkElement) {
+                        linkElementName = xLinkElement.getAttribute('name');
+                      }
+                      let linkElement = propertyElement.getElementsByTagName('Link')[0];
+                      if (!linkElementName && linkElement) {
+                        linkElementName = linkElement.getAttribute('value');
+                      }
+                      if (linkElementName) {
+                        object.linkedObjectName = linkElementName;
+                        if (this.objectData.has(linkElementName)) {
+                          this.objectData.get(linkElementName).inLinkCount += 1;
+                        }
+                      }
                     } else if (propertyName === 'Shape') {
                         let fileName = this.GetFirstChildValue (propertyElement, 'Part', 'file');
                         if (!this.HasFile (fileName)) {
@@ -286,10 +368,34 @@ class FreeCadDocument
                       }
                       object.fileName = fileName;
                       object.fileContent = this.files[fileName];
+                    } else if (propertyName === 'Tip' && propertyType === 'App::PropertyLink') {
+                      let linkElement = propertyElement.getElementsByTagName('Link')[0];
+                      if (linkElement) {
+                        object.tipName = linkElement.getAttribute('value');
+                      }
                     }
                 }
 
-                if (!hasShapePrp) {
+                if (!hasShapePrp && object.type === 'PartDesign::Body' && object.tipName) {
+                  for (let otherObjElem of objectDataElements) {
+                    if (otherObjElem.getAttribute('name') === object.tipName) {
+                      for (let propElem of otherObjElem.getElementsByTagName('Property')) {
+                        if (propElem.getAttribute('name') === 'Shape') {
+                          let tipFileName = this.GetFirstChildValue(propElem, 'Part', 'file');
+                          if (tipFileName && this.HasFile(tipFileName)) {
+                            object.fileName = tipFileName;
+                            object.fileContent = this.files[tipFileName];
+                            hasShapePrp = true;
+                          }
+                          break;
+                        }
+                      }
+                      break;
+                    }
+                  }
+                }
+
+                if (!hasShapePrp && !(object.IsContainerObject() && object.childs.length > 0)) {
                   // Check for BREP file with new naming first, then fallback to old naming for backward compatibility
                   let fileName = `lens_${name}.brp`
                   if (!this.HasFile (fileName)) {
@@ -310,6 +416,14 @@ class FreeCadDocument
                 for (let linkElement of linkElements) {
                     let linkedName = linkElement.getAttribute ('value');
                     if (this.objectData.has (linkedName)) {
+                        let linkedObject = this.objectData.get (linkedName);
+                        linkedObject.inLinkCount += 1;
+                    }
+                }
+                let xLinkElements = objectElement.getElementsByTagName ('XLink');
+                for (let xLinkElement of xLinkElements) {
+                    let linkedName = xLinkElement.getAttribute ('name');
+                    if (linkedName && this.objectData.has (linkedName)) {
                         let linkedObject = this.objectData.get (linkedName);
                         linkedObject.inLinkCount += 1;
                     }
@@ -341,36 +455,71 @@ class FreeCadDocument
                 if (propertyName === 'Visibility') {
                     let isVisibleString = this.GetFirstChildValue (propertyElement, 'Bool', 'value');
                     object.isVisible = (isVisibleString === 'true');
+                } else if (propertyName === 'OverrideMaterial') {
+                    let overrideString = this.GetFirstChildValue (propertyElement, 'Bool', 'value');
+                    object.overrideMaterial = (overrideString === 'true');
                 } else if (propertyName === 'ShapeColor') {
-                    /*
-                    <Property name="ShapeColor" type="App::PropertyColor" status="1">
-                        <PropertyColor value="1073807104"/>
-                    </Property>
-                     */
                     let colorString = this.GetFirstChildValue (propertyElement, 'PropertyColor', 'value');
-                    let colorInt = parseInt (colorString, 10);
-                    object.color = new THREE.Color(...intToRgba(colorInt))
+                    if (colorString) {
+                        let colorInt = parseInt (colorString, 10);
+                        object.shapeColor = new THREE.Color(...intToRgba(colorInt));
+                    }
+                } else if (propertyName === 'Transparency') {
+                    let transVal = this.GetFirstChildValue (propertyElement, 'Integer', 'value');
+                    if (!transVal) {
+                        transVal = this.GetFirstChildValue (propertyElement, 'Float', 'value');
+                    }
+                    if (!transVal) {
+                        transVal = this.GetFirstChildValue (propertyElement, 'PropertyPercent', 'value');
+                    }
+                    if (transVal !== null) {
+                        const transPercent = parseFloat (transVal);
+                        if (!isNaN (transPercent) && transPercent > 0) {
+                            object.transparency = Math.max (0, Math.min (1, transPercent / 100.0));
+                        }
+                    }
                 } else if (propertyName === 'ShapeAppearance') {
-                    /*
-                    <Property name="ShapeAppearance" type="App::PropertyMaterialList" status="9">
-                        <MaterialList file="ShapeAppearance" version="3"/>
-                    </Property>
-                     */
                     let file = this.GetFirstChildValue (propertyElement, 'MaterialList', 'file');
                     const shapeAppearanceBuffer = this.files[file];
-                    const materialList = readShapeAppearance(shapeAppearanceBuffer);
-                    if (materialList.length) {
-                        object.color = new THREE.Color(...intToRgba(materialList[0].specularColor))
+                    if (shapeAppearanceBuffer) {
+                        const materialList = readShapeAppearance (shapeAppearanceBuffer);
+                        if (materialList.length > 0) {
+                            object.materialList = materialList;
+                            if (materialList[0].diffuseRgb) {
+                                object.shapeAppearanceColor = new THREE.Color (...materialList[0].diffuseRgb);
+                            }
+                            if (materialList[0].transparency > 0 && object.transparency === 0) {
+                                object.transparency = materialList[0].transparency;
+                            }
+                        }
                     }
                 } else if (propertyName === 'ShapeMaterial') {
-                    /*
-                    <Property name="ShapeMaterial" type="App::PropertyMaterial" status="1">
-                        <PropertyMaterial ambientColor="858993408" diffuseColor="1073807104" specularColor="0" emissiveColor="0" shininess="0.2000000029802322" transparency="0.0000000000000000"/>
-                    </Property>
-                     */
                     let colorString = this.GetFirstChildValue (propertyElement, 'PropertyMaterial', 'diffuseColor');
-                    const colorInt = parseInt (colorString, 10);
-                    object.color = new THREE.Color(...intToRgba(colorInt));
+                    if (colorString) {
+                        const colorInt = parseInt (colorString, 10);
+                        object.shapeMaterialColor = new THREE.Color (...intToRgba (colorInt));
+                    }
+                    let transString = this.GetFirstChildValue (propertyElement, 'PropertyMaterial', 'transparency');
+                    if (transString && object.transparency === 0) {
+                        const transVal = parseFloat (transString);
+                        if (!isNaN (transVal) && transVal > 0) {
+                            object.transparency = Math.max (0, Math.min (1, transVal));
+                        }
+                    }
+                }
+            }
+
+            // Determine final object.color with proper FreeCAD precedence:
+            // 1. ShapeAppearance (FreeCAD version 3 format)
+            // 2. ShapeColor
+            // 3. ShapeMaterial (for links, only if OverrideMaterial is true)
+            if (object.shapeAppearanceColor) {
+                object.color = object.shapeAppearanceColor;
+            } else if (object.shapeColor) {
+                object.color = object.shapeColor;
+            } else if (object.shapeMaterialColor) {
+                if (!object.IsLinkObject() || object.overrideMaterial) {
+                    object.color = object.shapeMaterialColor;
                 }
             }
         }
@@ -424,8 +573,23 @@ class FreeCadDocument
               const propertyValuePx = this.GetFirstChildValue (propertyElement, 'PropertyPlacement', 'Px');
               const propertyValuePy = this.GetFirstChildValue (propertyElement, 'PropertyPlacement', 'Py');
               const propertyValuePz = this.GetFirstChildValue (propertyElement, 'PropertyPlacement', 'Pz');
+              const propertyValueQ0 = this.GetFirstChildValue (propertyElement, 'PropertyPlacement', 'Q0');
+              const propertyValueQ1 = this.GetFirstChildValue (propertyElement, 'PropertyPlacement', 'Q1');
+              const propertyValueQ2 = this.GetFirstChildValue (propertyElement, 'PropertyPlacement', 'Q2');
+              const propertyValueQ3 = this.GetFirstChildValue (propertyElement, 'PropertyPlacement', 'Q3');
+
+              const quat = (propertyValueQ0 !== null && propertyValueQ1 !== null && propertyValueQ2 !== null && propertyValueQ3 !== null)
+                ? [parseFloat(propertyValueQ0), parseFloat(propertyValueQ1), parseFloat(propertyValueQ2), parseFloat(propertyValueQ3)]
+                : null;
+
               property = new Property (PropertyType.Placement, propertyName, [
-                propertyValueXAxis, propertyValueYAxis, propertyValueZAxis, propertyValueAngle, [propertyValuePx, propertyValuePy, propertyValuePz]]);
+                parseFloat(propertyValueXAxis || 0),
+                parseFloat(propertyValueYAxis || 0),
+                parseFloat(propertyValueZAxis || 0),
+                parseFloat(propertyValueAngle || 0),
+                [parseFloat(propertyValuePx || 0), parseFloat(propertyValuePy || 0), parseFloat(propertyValuePz || 0)],
+                quat
+              ]);
             }
             if (property !== null) {
                 propertyGroup.AddProperty (property);
@@ -467,6 +631,7 @@ export class ImporterFcstd
     {
         this.model = new Model ();
         this.worker = null;
+        this.workers = [];
         this.document = null;
         this.objects = [];
     }
@@ -491,6 +656,10 @@ export class ImporterFcstd
             this.worker.terminate ();
             this.worker = null;
         }
+        if (this.workers && this.workers.length > 0) {
+            this.workers.forEach (w => w.terminate ());
+            this.workers = [];
+        }
         this.document = null;
     }
 
@@ -498,7 +667,14 @@ export class ImporterFcstd
     {
         this.model = new Model ();
         this.objects = [];
-        this.worker = null;
+        if (this.worker !== null) {
+            this.worker.terminate ();
+            this.worker = null;
+        }
+        if (this.workers && this.workers.length > 0) {
+            this.workers.forEach (w => w.terminate ());
+            this.workers = [];
+        }
         this.document = new FreeCadDocument ();
     }
 
@@ -579,85 +755,319 @@ export class ImporterFcstd
           })
         }
 
-        occtimportjs().then(occt => {
-            for (let obj of objects) {
-                const result = occt.ReadBrepFile(obj.fileContent, null);
-                if (result !== null) {
-                    this.OnFileConverted(obj, result, null);
-                }
-            }
+        const freeCadToModelObject = new Map();
+        const totalObjects = objects.length;
+        if (totalObjects === 0) {
+            finishConversion();
+            return;
+        }
+        let convertedCount = 0;
 
-            // Assembly object creation
+        const defaultParams = {
+            linearDeflectionType: 'absolute_value',
+            linearDeflection: 0.1,
+            angularDeflection: 0.08
+        };
+        const fallbackParams = {
+            linearDeflectionType: 'absolute_value',
+            linearDeflection: 0.05,
+            angularDeflection: 0.08
+        };
+
+        const applyPlacementToObject = (object3d, placementPrp) => {
+          if (!placementPrp || !placementPrp.value) return;
+          const [ox, oy, oz, angle, pos, quat] = placementPrp.value;
+          if (quat && quat.length === 4) {
+            const q = new THREE.Quaternion(quat[0], quat[1], quat[2], quat[3]);
+            if (q.lengthSq() > 0) {
+              object3d.quaternion.copy(q);
+            }
+          } else if (angle !== 0 && (ox !== 0 || oy !== 0 || oz !== 0)) {
+            const axis = new THREE.Vector3(ox, oy, oz);
+            if (axis.lengthSq() > 0) {
+              axis.normalize();
+              object3d.rotateOnAxis(axis, angle);
+            }
+          }
+          if (Array.isArray(pos)) {
+            const [px, py, pz] = pos;
+            if (px !== 0 || py !== 0 || pz !== 0) {
+              object3d.position.set(px, py, pz);
+            }
+          }
+        };
+
+        const isBimOrGroupContainer = (object) => {
+          return object.type === 'App::GeometryPython' ||
+                 object.type === 'App::DocumentObjectGroup' ||
+                 object.type.startsWith('Arch::') ||
+                 object.type.startsWith('BIM::');
+        };
+
+        const finishConversion = () => {
+            // Container and Assembly object creation
             for (let [objectName, object] of document.objectData) {
-              if (object.IsAssemblyObject()) {
+              if (object.IsContainerObject()) {
                 const object3d = new ModelObject3D();
                 this.AssignDataToModelObject(object, object3d);
 
-                object3d.SetType(ModelObjectType.Assembly);
+                object3d.SetType(object.IsAssemblyObject() ? ModelObjectType.Assembly : ModelObjectType.Group);
                 const group = new THREE.Group();
 
-                for (let o of object.childs) {
-                  const modelObject = this.model.GetObjectByName(o.shapeName);
-                  if (modelObject) {
-                    group.add(modelObject.object3d);
-                    modelObject.SetParent(object3d);
-                    object3d.AddChildren(modelObject);
-                  }
-                }
-
-                if (object.properties !== null) {
+                // Only apply placement to assemblies and mechanical parts.
+                // BIM/Arch spatial containers (BuildingPart, Site, DocumentObjectGroup)
+                // hold child shapes whose BRep geometry is already in global/world coordinates.
+                if (object.properties !== null && !isBimOrGroupContainer(object)) {
                   const placementPrp = object.properties.GetPropertyByName('Placement');
-                  if (placementPrp) {
-                    const axis = new THREE.Vector3(placementPrp.value[0], placementPrp.value[1], placementPrp.value[2]);
-                    axis.normalize();
-                    group.rotateOnAxis(axis, placementPrp.value[3])
-                  }
+                  applyPlacementToObject(group, placementPrp);
                 }
                 object3d.SetObject3d(group);
                 this.model.AddObject(object3d);
+                freeCadToModelObject.set(object.name, object3d);
               }
+            }
 
+            // App::Link object creation (instance mesh and apply link placement)
+            const resolveLinkTarget = (targetName, depth = 0) => {
+              if (!targetName || depth > 10) return null;
+              const targetObj = document.objectData.get(targetName);
+              if (targetObj && targetObj.IsLinkObject() && targetObj.linkedObjectName) {
+                return resolveLinkTarget(targetObj.linkedObjectName, depth + 1);
+              }
+              return freeCadToModelObject.get(targetName);
+            };
+
+            for (let [objectName, object] of document.objectData) {
+              if (object.IsLinkObject()) {
+                const linkModelObj = new ModelObject3D();
+                this.AssignDataToModelObject(object, linkModelObj);
+                linkModelObj.SetType(ModelObjectType.Link);
+
+                const linkGroup = new THREE.Group();
+                const targetModelObj = resolveLinkTarget(object.linkedObjectName);
+
+                let effectiveColor = null;
+                if (object.overrideMaterial && object.color) {
+                  effectiveColor = object.color;
+                }
+
+                if (effectiveColor) {
+                  linkModelObj.SetColor(effectiveColor);
+                } else if (targetModelObj && targetModelObj.GetColor) {
+                  linkModelObj.SetColor(targetModelObj.GetColor());
+                }
+
+                if (targetModelObj && targetModelObj.GetObject3d()) {
+                  const target3d = targetModelObj.GetObject3d();
+                  target3d.traverse(child => {
+                    if (child.isMesh) {
+                      const clonedMesh = child.clone();
+                      if (child.material) {
+                        if (Array.isArray(child.material)) {
+                          clonedMesh.material = child.material.map(m => m.clone());
+                          if (effectiveColor) {
+                            clonedMesh.material.forEach(m => m.color.copy(effectiveColor));
+                          }
+                        } else {
+                          clonedMesh.material = child.material.clone();
+                          if (effectiveColor) {
+                            clonedMesh.material.color.copy(effectiveColor);
+                          }
+                        }
+                      }
+                      linkGroup.add(clonedMesh);
+                      linkModelObj.AddMesh(clonedMesh);
+                    }
+                  });
+                }
+
+                if (object.properties !== null) {
+                  const placementPrp = object.properties.GetPropertyByName('Placement') || object.properties.GetPropertyByName('LinkPlacement');
+                  applyPlacementToObject(linkGroup, placementPrp);
+                }
+
+                linkModelObj.SetObject3d(linkGroup);
+                this.model.AddObject(linkModelObj);
+                freeCadToModelObject.set(object.name, linkModelObj);
+              }
+            }
+
+            // Establish parent-child hierarchy for all containers
+            for (let [objectName, object] of document.objectData) {
+              if (object.IsContainerObject() && object.childs.length > 0) {
+                const parentModelObj = freeCadToModelObject.get(object.name);
+                if (!parentModelObj) continue;
+                const parentGroup = parentModelObj.GetObject3d();
+
+                for (let child of object.childs) {
+                  const childModelObj = freeCadToModelObject.get(child.name);
+                  if (childModelObj && childModelObj.parent === null) {
+                    parentGroup.add(childModelObj.GetObject3d());
+                    childModelObj.SetParent(parentModelObj);
+                    parentModelObj.AddChildren(childModelObj);
+                  }
+                }
+              }
+            }
+
+            // If an Assembly is present, automatically hide pure CAD definition groups so
+            // unpositioned source shapes don't overlap the assembled model at the origin.
+            const hasAssembly = Array.from(document.objectData.values()).some(o => o.IsAssemblyObject());
+            if (hasAssembly) {
+              for (let [objectName, object] of document.objectData) {
+                if (object.IsContainerObject() && !object.IsAssemblyObject() && object.childs.length > 0) {
+                  const allChildrenLinked = object.childs.every(c => c.inLinkCount > 0);
+                  if (allChildrenLinked) {
+                    const containerModelObj = freeCadToModelObject.get(object.name);
+                    if (containerModelObj) {
+                      containerModelObj.ToggleVisibility(false);
+                    }
+                  }
+                }
+              }
+            }
+
+            const isInsideCompound = (object) => {
+              let cur = object.parent;
+              while (cur) {
+                if (cur.type && (cur.type.startsWith('Part::Compound') || cur.type === 'Part::Compound2' || cur.type === 'Part::CompoundFilter')) {
+                  return true;
+                }
+                cur = cur.parent;
+              }
+              return false;
+            };
+
+            // Apply initial visibility from GuiDocument.xml to containers and objects
+            for (let [objectName, object] of document.objectData) {
+              // Shapes inside a Part::Compound in FreeCAD always have isVisible=false in XML
+              // because their visibility is inherited from the parent compound.
+              if (isInsideCompound(object)) {
+                continue;
+              }
+              if (!object.isVisible) {
+                const modelObj = freeCadToModelObject.get(objectName);
+                if (modelObj) {
+                  modelObj.ToggleVisibility(false);
+                }
+              }
             }
 
             onFinish(this.model);
-        })
+        };
 
-        // this.worker = new Worker('/occt-import-js/dist/occt-import-js-worker.js');
-        //
-        // let convertedObjectCount = 0;
-        // let colorToMaterial = null;
-        // let onFileConverted = (resultContent) => {
-        //     if (resultContent !== null) {
-        //         let currentObject = objects[convertedObjectCount];
-        //         this.OnFileConverted (currentObject, resultContent, colorToMaterial);
-        //     }
-        //     convertedObjectCount += 1;
-        //     if (convertedObjectCount === objects.length) {
-        //         this.worker.terminate();
-        //         onFinish (this.model);
-        //     } else {
-        //         let currentObject = objects[convertedObjectCount];
-        //         this.worker.postMessage ({
-        //             format : 'brep',
-        //             buffer : currentObject.fileContent
-        //         });
-        //     }
-        // };
-        //
-        // this.worker.addEventListener ('message', (ev) => {
-        //     onFileConverted (ev.data);
-        // });
-        //
-        // this.worker.addEventListener ('error', (ev) => {
-        //     this.worker.terminate()
-        //     onFileConverted (null);
-        // });
-        //
-        // let currentObject = objects[convertedObjectCount];
-        // this.worker.postMessage ({
-        //     format : 'brep',
-        //     buffer : currentObject.fileContent
-        // });
+        // Try parallel Web Worker pool for responsive UI and multi-core acceleration
+        if (typeof Worker !== 'undefined') {
+            const poolSize = Math.max(2, Math.min(navigator.hardwareConcurrency || 4, 6));
+            this.workers = [];
+            let nextIndex = 0;
+            let finished = false;
+
+            const sendNext = (worker) => {
+                if (finished) return;
+                if (nextIndex < totalObjects) {
+                    const currentIndex = nextIndex++;
+                    const obj = objects[currentIndex];
+                    worker.postMessage({
+                        id: currentIndex,
+                        format: 'brep',
+                        buffer: obj.fileContent,
+                        params: defaultParams,
+                        fallbackParams: fallbackParams
+                    });
+                }
+            };
+
+            for (let i = 0; i < poolSize; i++) {
+                let worker;
+                try {
+                    worker = new Worker('/occt-import-js/dist/occt-import-js-worker.js');
+                } catch (e) {
+                    console.warn('Worker creation failed, falling back to main thread', e);
+                    break;
+                }
+
+                worker.onmessage = (ev) => {
+                    if (finished) return;
+                    const { id, result } = ev.data;
+                    if (id !== undefined && id < totalObjects) {
+                        const obj = objects[id];
+                        if (result && result.meshes) {
+                            const object3d = this.OnFileConverted(obj, result, null);
+                            if (object3d) {
+                                freeCadToModelObject.set(obj.name, object3d);
+                            }
+                        }
+                    }
+
+                    convertedCount++;
+                    if (convertedCount >= totalObjects) {
+                        finished = true;
+                        this.workers.forEach(w => w.terminate());
+                        this.workers = [];
+                        finishConversion();
+                    } else {
+                        sendNext(worker);
+                    }
+                };
+
+                worker.onerror = (err) => {
+                    console.error('Worker error:', err);
+                    if (finished) return;
+                    convertedCount++;
+                    if (convertedCount >= totalObjects) {
+                        finished = true;
+                        this.workers.forEach(w => w.terminate());
+                        this.workers = [];
+                        finishConversion();
+                    } else {
+                        sendNext(worker);
+                    }
+                };
+
+                this.workers.push(worker);
+                sendNext(worker);
+            }
+
+            if (this.workers.length > 0) {
+                return;
+            }
+        }
+
+        // Fallback: asynchronous chunked main thread processing with event loop yielding
+        occtimportjs().then(async occt => {
+            for (let i = 0; i < objects.length; i++) {
+                const obj = objects[i];
+                let result = occt.ReadBrepFile(obj.fileContent, defaultParams);
+                if (!result || !result.meshes || result.meshes.length === 0) {
+                    result = occt.ReadBrepFile(obj.fileContent, null);
+                } else {
+                    const hasMissingFaces = result.meshes.some(m =>
+                        m.brep_faces && m.brep_faces.some(f => f.last < f.first)
+                    );
+                    if (hasMissingFaces) {
+                        const fallbackResult = occt.ReadBrepFile(obj.fileContent, fallbackParams);
+                        if (fallbackResult && fallbackResult.meshes && fallbackResult.meshes.length > 0) {
+                            result = fallbackResult;
+                        }
+                    }
+                }
+
+                if (result && result.meshes) {
+                    const object3d = this.OnFileConverted(obj, result, null);
+                    if (object3d) {
+                        freeCadToModelObject.set(obj.name, object3d);
+                    }
+                }
+
+                // Yield to the browser event loop every 5 objects to keep UI alive
+                if (i % 5 === 0) {
+                    await new Promise(resolve => setTimeout(resolve, 0));
+                }
+            }
+
+            finishConversion();
+        });
     }
 
     OnFileConverted (object, resultContent, colorToMaterial)
@@ -672,30 +1082,163 @@ export class ImporterFcstd
 
         object3d.SetType(ModelObjectType.Shape);
 
+        // Per-object material cache to avoid creating redundant duplicate materials while preventing cross-object mutation
+        const objectMaterialCache = new Map();
+        const getOrCreateMaterial = (r, g, b, transparency = 0, shininess = 0.2, specularRgb = null) => {
+            const isTransparent = transparency > 0.005;
+            const opacity = isTransparent ? Math.max(0.05, 1.0 - transparency) : 1.0;
+            const rKey = Math.round(r * 255);
+            const gKey = Math.round(g * 255);
+            const bKey = Math.round(b * 255);
+            const opKey = Math.round(opacity * 100);
+            const shinKey = Math.round(shininess * 100);
+            const key = `${rKey}_${gKey}_${bKey}_${opKey}_${shinKey}`;
+
+            if (objectMaterialCache.has(key)) {
+                return objectMaterialCache.get(key);
+            }
+
+            const matParams = {
+                color: new THREE.Color(r, g, b),
+                transparent: isTransparent,
+                opacity: opacity,
+                side: isTransparent ? THREE.DoubleSide : THREE.FrontSide,
+                depthWrite: !isTransparent,
+            };
+
+            if (isTransparent) {
+                // Architectural glass styling: high specular gloss, subtle highlight, double-sided
+                matParams.shininess = 90;
+                matParams.specular = new THREE.Color(0.8, 0.8, 0.8);
+            } else {
+                matParams.shininess = Math.max(10, Math.min(100, (shininess || 0.2) * 100));
+                if (specularRgb && (specularRgb[0] > 0 || specularRgb[1] > 0 || specularRgb[2] > 0)) {
+                    matParams.specular = new THREE.Color(specularRgb[0], specularRgb[1], specularRgb[2]);
+                }
+            }
+
+            const mat = new THREE.MeshPhongMaterial(matParams);
+            objectMaterialCache.set(key, mat);
+            return mat;
+        };
+
         let mainObject = new THREE.Object3D();
+        let globalFaceOffset = 0;
+
         for (let resultMesh of resultContent.meshes) {
             let geometry = new THREE.BufferGeometry();
 
-            geometry.setAttribute('position', new THREE.Float32BufferAttribute(resultMesh.attributes.position.array, 3));
-            if (resultMesh.attributes.normal) {
-                geometry.setAttribute('normal', new THREE.Float32BufferAttribute(resultMesh.attributes.normal.array, 3));
-            }
-            const index = Uint32Array.from(resultMesh.index.array);
-            geometry.setIndex(new THREE.BufferAttribute(index, 1));
+            const posArray = resultMesh.attributes.position.array;
+            const idxArray = Uint32Array.from(resultMesh.index.array);
+            const normArray = resultMesh.attributes.normal ? resultMesh.attributes.normal.array : null;
+            const originalIndicesCount = idxArray.length;
 
-            let material = new THREE.MeshPhongMaterial({color: object.GetColor()})
-            const mesh = new THREE.Mesh (geometry, material);
+            // Automatically heal open boundary loops / holes to ensure 2-manifold watertight geometry for section cuts
+            const healed = healMeshHoles(posArray, idxArray, normArray);
+
+            geometry.setAttribute('position', new THREE.Float32BufferAttribute(healed.positions, 3));
+            if (healed.normals) {
+                geometry.setAttribute('normal', new THREE.Float32BufferAttribute(healed.normals, 3));
+            }
+            geometry.setIndex(new THREE.BufferAttribute(healed.indices, 1));
+
+            const brepFaces = resultMesh.brep_faces;
+            const hasPerFaceMaterials = object.materialList &&
+                                        object.materialList.length > 0 &&
+                                        brepFaces &&
+                                        brepFaces.length > 0;
+
+            let meshMaterial = null;
+
+            if (hasPerFaceMaterials) {
+                const meshMaterials = [];
+                const localMatMap = new Map();
+
+                for (let fIdx = 0; fIdx < brepFaces.length; fIdx++) {
+                    const face = brepFaces[fIdx];
+                    if (face.last < face.first) continue;
+
+                    const globalFaceIdx = globalFaceOffset + fIdx;
+                    const matData = (globalFaceIdx < object.materialList.length)
+                        ? object.materialList[globalFaceIdx]
+                        : null;
+
+                    let r, g, b, trans, shininess, specular;
+                    if (matData) {
+                        r = matData.diffuseRgb[0];
+                        g = matData.diffuseRgb[1];
+                        b = matData.diffuseRgb[2];
+                        trans = matData.transparency > 0 ? matData.transparency : (object.transparency || 0);
+                        shininess = matData.shininess;
+                        specular = matData.specularRgb;
+                    } else if (face.color) {
+                        r = face.color[0];
+                        g = face.color[1];
+                        b = face.color[2];
+                        trans = object.transparency || 0;
+                        shininess = 0.2;
+                    } else {
+                        const baseColor = object.GetColor();
+                        r = baseColor.r;
+                        g = baseColor.g;
+                        b = baseColor.b;
+                        trans = object.transparency || 0;
+                        shininess = 0.2;
+                    }
+
+                    const mat = getOrCreateMaterial(r, g, b, trans, shininess, specular);
+                    let localIdx = localMatMap.get(mat);
+                    if (localIdx === undefined) {
+                        localIdx = meshMaterials.length;
+                        localMatMap.set(mat, localIdx);
+                        meshMaterials.push(mat);
+                    }
+
+                    const start = face.first * 3;
+                    const count = (face.last - face.first + 1) * 3;
+                    geometry.addGroup(start, count, localIdx);
+                }
+
+                // If healMeshHoles added new boundary-capping triangles, map them to default material group (index 0)
+                if (healed.indices.length > originalIndicesCount) {
+                    const extraStart = originalIndicesCount;
+                    const extraCount = healed.indices.length - originalIndicesCount;
+                    geometry.addGroup(extraStart, extraCount, 0);
+                }
+
+                if (meshMaterials.length === 1) {
+                    geometry.clearGroups();
+                    meshMaterial = meshMaterials[0];
+                } else if (meshMaterials.length > 1) {
+                    meshMaterial = meshMaterials;
+                }
+            }
+
+            if (!meshMaterial) {
+                const baseColor = object.GetColor();
+                const trans = object.transparency || 0;
+                meshMaterial = getOrCreateMaterial(baseColor.r, baseColor.g, baseColor.b, trans);
+            }
+
+            const mesh = new THREE.Mesh(geometry, meshMaterial);
             mainObject.add(mesh);
+            object3d.AddMesh(mesh);
+
+            if (brepFaces) {
+                globalFaceOffset += brepFaces.length;
+            }
         }
         object3d.SetObject3d(mainObject);
-
         this.model.AddObject(object3d);
+        return object3d;
 
     }
 
     AssignDataToModelObject(freecadObj, object3d) {
-      if (freecadObj.shapeName !== null) {
+      if (freecadObj.shapeName !== null && freecadObj.shapeName !== '') {
         object3d.SetName (freecadObj.shapeName);
+      } else if (freecadObj.name !== null) {
+        object3d.SetName (freecadObj.name);
       }
       if (freecadObj.name !== null) {
         object3d.SetRealName (freecadObj.name);

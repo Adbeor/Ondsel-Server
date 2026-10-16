@@ -5,6 +5,7 @@
 import * as THREE from 'three';
 import occtimportjs from 'occt-import-js';
 import { OBJ_COLOR } from '@/threejs/libs/constants';
+import { healMeshHoles } from './utils.js';
 import { Model } from '@/threejs/libs/model/model';
 import {ModelObject3D, ModelObjectType} from '@/threejs/libs/model/object';
 
@@ -44,7 +45,14 @@ export class ImporterStep {
   ImportContent (fileContent, onFinish) {
 
     occtimportjs().then (occt => {
-      const data = occt.ReadStepFile(fileContent, null);
+      let data = occt.ReadStepFile(fileContent, {
+        linearDeflectionType: 'absolute_value',
+        linearDeflection: 0.1,
+        angularDeflection: 0.08
+      });
+      if (!data || !data.meshes || data.meshes.length === 0) {
+        data = occt.ReadStepFile(fileContent, null);
+      }
       for (let resultMesh of data.meshes) {
 
         let object3d = new ModelObject3D ();
@@ -61,12 +69,17 @@ export class ImporterStep {
         let mainObject = new THREE.Object3D();
         let geometry = new THREE.BufferGeometry();
 
-        geometry.setAttribute('position', new THREE.Float32BufferAttribute(resultMesh.attributes.position.array, 3));
-        if (resultMesh.attributes.normal) {
-          geometry.setAttribute('normal', new THREE.Float32BufferAttribute(resultMesh.attributes.normal.array, 3));
+        const posArray = resultMesh.attributes.position.array;
+        const idxArray = Uint32Array.from(resultMesh.index.array);
+        const normArray = resultMesh.attributes.normal ? resultMesh.attributes.normal.array : null;
+
+        const healed = healMeshHoles(posArray, idxArray, normArray);
+
+        geometry.setAttribute('position', new THREE.Float32BufferAttribute(healed.positions, 3));
+        if (healed.normals) {
+          geometry.setAttribute('normal', new THREE.Float32BufferAttribute(healed.normals, 3));
         }
-        const index = Uint32Array.from(resultMesh.index.array);
-        geometry.setIndex(new THREE.BufferAttribute(index, 1));
+        geometry.setIndex(new THREE.BufferAttribute(healed.indices, 1));
         let material = new THREE.MeshPhongMaterial({color: object3d.GetColor()})
         const mesh = new THREE.Mesh (geometry, material);
         mainObject.add(mesh);
@@ -76,49 +89,45 @@ export class ImporterStep {
       }
 
       // Create Tree Structure
+      if (data.root && data.root.children && data.root.children.length > 0) {
+        const meshObjects = this.model.GetObjects().slice(0, data.meshes.length);
 
-      for (let root of data.root.children) {
-        let rootObj = this.model.GetObjectByName(root.name);
-        if (!rootObj) {
-          rootObj = new ModelObject3D();
-          rootObj.SetType(ModelObjectType.Group);
-          rootObj.SetName(root.name);
-          rootObj.SetRealName(root.name);
-          const rootObjGroup = new THREE.Group();
-          rootObj.SetObject3d(rootObjGroup);
-          this.model.AddObject(rootObj);
-        }
-        for (let child of root.children) {
-          let childObj = this.model.GetObjectByName(child.name);
-          if (!childObj) {
-            childObj = new ModelObject3D();
-            childObj.SetType(ModelObjectType.Group);
-            const childObjGroup = new THREE.Group();
-            childObj.SetName(child.name);
-            childObj.SetRealName(child.name);
-            childObj.SetObject3d(childObjGroup);
-            this.model.AddObject(childObj);
-          }
-          rootObj.AddChildren(childObj);
-          rootObj.GetObject3d().add(childObj.GetObject3d());
-          childObj.SetParent(rootObj);
-          for (let index in child.children) {
-            const indexObj = this.model.GetObjects()[index];
-            childObj.GetObject3d().add(indexObj.GetObject3d());
-            childObj.AddChildren(indexObj);
-            indexObj.SetParent(childObj);
-          }
+        const processNode = (node) => {
+          const group = new THREE.Group();
+          const nodeObj = new ModelObject3D();
+          nodeObj.SetType(ModelObjectType.Group);
+          nodeObj.SetName(node.name || 'Group');
+          nodeObj.SetRealName(node.name || 'Group');
+          nodeObj.SetObject3d(group);
+          this.model.AddObject(nodeObj);
 
-          for (let meshIndex of child.meshes) {
-            const meshObj = this.model.GetObjects()[meshIndex]
-            if (childObj.GetName() === meshObj.GetName()) {
-              continue;
+          if (node.meshes) {
+            for (let meshIndex of node.meshes) {
+              const meshObj = meshObjects[meshIndex];
+              if (meshObj && meshObj.parent === null) {
+                group.add(meshObj.GetObject3d());
+                nodeObj.AddChildren(meshObj);
+                meshObj.SetParent(nodeObj);
+              }
             }
-
-            childObj.GetObject3d().add(meshObj.GetObject3d());
-            childObj.AddChildren(meshObj);
-            meshObj.SetParent(childObj);
           }
+
+          if (node.children) {
+            for (let childNode of node.children) {
+              const childObj = processNode(childNode);
+              if (childObj && childObj.parent === null) {
+                group.add(childObj.GetObject3d());
+                nodeObj.AddChildren(childObj);
+                childObj.SetParent(nodeObj);
+              }
+            }
+          }
+
+          return nodeObj;
+        };
+
+        for (let root of data.root.children) {
+          processNode(root);
         }
       }
       onFinish(this.model);

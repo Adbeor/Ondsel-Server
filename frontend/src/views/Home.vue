@@ -323,15 +323,33 @@ export default {
     const modelId = this.$route.params.id;
     if (modelId) {
       try {
-        this.model = await Model.get(modelId, {query: {'isSharedModel': false}});
-        let query = {};
-        if (!this.user || this.model && !this.model.haveWriteAccess) {
-          query = { publicInfo: 'true' };
+        let query = { 'isSharedModel': false };
+        if (!this.user) {
+          query.publicInfo = 'true';
         }
-        await Workspace.get(this.model.file.workspace._id, { query: query });
-        await Organization.get(this.workspace.organizationId, { query: query });
+        this.model = await Model.get(modelId, { query });
+        let refQuery = {};
+        if (!this.user || (this.model && !this.model.haveWriteAccess)) {
+          refQuery = { publicInfo: 'true' };
+        }
+        if (this.model?.file?.workspace?._id) {
+          await Workspace.get(this.model.file.workspace._id, { query: refQuery });
+          if (this.workspace?.organizationId) {
+            await Organization.get(this.workspace.organizationId, { query: refQuery });
+          }
+        }
       } catch (error) {
-        this.error = 'NotFound';
+        try {
+          this.model = await Model.get(modelId, { query: { 'isSharedModel': false, publicInfo: 'true' } });
+          if (this.model?.file?.workspace?._id) {
+            await Workspace.get(this.model.file.workspace._id, { query: { publicInfo: 'true' } });
+            if (this.workspace?.organizationId) {
+              await Organization.get(this.workspace.organizationId, { query: { publicInfo: 'true' } });
+            }
+          }
+        } catch (fallbackError) {
+          this.error = 'NotFound';
+        }
       }
       if (this.model && !this.model.errorMsg && !this.model.objUrl && !this.model.isThumbnailGenerated) {
         await this.model.patch({
@@ -339,7 +357,7 @@ export default {
             shouldStartObjGeneration: true,
             uniqueFileName: this.model.uniqueFileName,
           }
-        })
+        });
       }
     }
   },
@@ -612,14 +630,21 @@ export default {
     }
   },
   watch: {
-    'model.isObjGenerated'(v) {
-      if (v && !this.model.isObjGenerationInProgress) {
-        if (this.isReloadingOBJ) {
-          this.$refs.modelViewer.reloadOBJ(this.model.objUrl);
-        } else {
-          this.$refs.modelViewer.init(this.model.objUrl);
+    'model.isObjGenerated': {
+      handler(v) {
+        if (v && !this.model?.isObjGenerationInProgress) {
+          this.$nextTick(() => {
+            if (this.$refs.modelViewer && this.model?.objUrl) {
+              if (this.isReloadingOBJ) {
+                this.$refs.modelViewer.reloadOBJ(this.model.objUrl);
+              } else {
+                this.$refs.modelViewer.init(this.model.objUrl);
+              }
+            }
+          });
         }
-      }
+      },
+      immediate: true
     },
   }
 }

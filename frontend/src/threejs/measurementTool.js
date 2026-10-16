@@ -795,6 +795,120 @@ export function createThickRingMesh(centerPt, U, V, radius, halfWidth = null, co
 }
 
 /**
+ * Computes principal 3D planar dimensions of a face (span and minimum span).
+ * Used for dynamic proportional scaling of boundary tubes, normal arrows, and click pins.
+ */
+export function getFaceDimensions(faceData) {
+  if (!faceData) return { span: 10.0, minSpan: 10.0 };
+  let faceBox = null;
+  if (faceData.faceGeometry) {
+    if (!faceData.faceGeometry.boundingBox) {
+      faceData.faceGeometry.computeBoundingBox();
+    }
+    faceBox = faceData.faceGeometry.boundingBox;
+  }
+
+  if ((!faceBox || faceBox.isEmpty()) && faceData.boundarySegments && faceData.boundarySegments.length > 0) {
+    faceBox = new THREE.Box3();
+    for (let i = 0; i < faceData.boundarySegments.length; i++) {
+      faceBox.expandByPoint(faceData.boundarySegments[i]);
+    }
+  }
+
+  if ((!faceBox || faceBox.isEmpty()) && faceData.samplePoints && faceData.samplePoints.length > 0) {
+    faceBox = new THREE.Box3();
+    for (let i = 0; i < faceData.samplePoints.length; i++) {
+      faceBox.expandByPoint(faceData.samplePoints[i]);
+    }
+  }
+
+  if (faceBox && !faceBox.isEmpty()) {
+    const size = faceBox.getSize(new THREE.Vector3());
+    const dims = [size.x, size.y, size.z].sort((a, b) => b - a);
+    const dMax = dims[0];
+    const dMid = dims[1];
+    const span = Math.max(0.1, dMax);
+    const minSpan = Math.max(0.1, dMid > 0.005 ? dMid : dMax);
+    return { span, minSpan };
+  }
+
+  return { span: 10.0, minSpan: 10.0 };
+}
+
+/**
+ * Creates an adaptive normal vector arrow group indicating face or plane orientation.
+ * Contains a canonical unit arrow (shaft + cone head) oriented along normal,
+ * which adapts to camera zoom (screen pixels) and is strictly capped by face dimensions.
+ */
+export function createAdaptiveArrowGroup(point, normal, colorHex, faceSpan, faceMinSpan, depthTest = true, renderOrder = 3017) {
+  const group = new THREE.Group();
+  group.name = 'adaptiveNormalArrow';
+  group.position.copy(point);
+
+  // Align group along normal: local +Y points in direction of normal
+  const up = new THREE.Vector3(0, 1, 0);
+  const n = (normal && normal.isVector3) ? normal.clone().normalize() : up.clone();
+  const quat = new THREE.Quaternion();
+  if (n.y < -0.9999) {
+    quat.setFromAxisAngle(new THREE.Vector3(1, 0, 0), Math.PI);
+  } else if (n.y > 0.9999) {
+    quat.identity();
+  } else {
+    quat.setFromUnitVectors(up, n);
+  }
+  group.quaternion.copy(quat);
+
+  const baseTotalLen = 10.0;
+  const baseConeLen = 2.8;
+  const baseShaftLen = baseTotalLen - baseConeLen; // 7.2
+  const baseShaftR = 0.35;
+  const baseConeR = 0.95;
+
+  // 1. Shaft cylinder
+  const shaftGeom = new THREE.CylinderGeometry(baseShaftR, baseShaftR, baseShaftLen, 12, 1);
+  const shaftMat = new THREE.MeshBasicMaterial({
+    color: colorHex,
+    depthTest: depthTest,
+    depthWrite: false,
+    polygonOffset: true,
+    polygonOffsetFactor: -5,
+    polygonOffsetUnits: -5
+  });
+  const shaftMesh = new THREE.Mesh(shaftGeom, shaftMat);
+  shaftMesh.position.set(0, baseShaftLen * 0.5, 0);
+  shaftMesh.renderOrder = renderOrder;
+  group.add(shaftMesh);
+
+  // 2. Cone head
+  const coneGeom = new THREE.ConeGeometry(baseConeR, baseConeLen, 16);
+  const coneMat = new THREE.MeshBasicMaterial({
+    color: colorHex,
+    depthTest: depthTest,
+    depthWrite: false,
+    polygonOffset: true,
+    polygonOffsetFactor: -5,
+    polygonOffsetUnits: -5
+  });
+  const coneMesh = new THREE.Mesh(coneGeom, coneMat);
+  coneMesh.position.set(0, baseShaftLen + baseConeLen * 0.5, 0);
+  coneMesh.renderOrder = renderOrder;
+  group.add(coneMesh);
+
+  group.userData.adaptive = {
+    type: 'arrow',
+    worldPoint: point.clone(),
+    featureLength: Math.min(faceMinSpan, faceSpan),
+    targetPixels: 34.0, // 34 pixels target on screen
+    maxRatio: 0.65,     // At most 65% of face dimension (never overwhelms face)
+    minWorld: 0.06,     // Minimum world length
+    maxWorld: 14.0,     // Maximum world length
+    baseLength: baseTotalLen
+  };
+
+  return group;
+}
+
+/**
  * Computes shortest distance and closest points between two 3D lines (C1, A1) and (C2, A2)
  */
 export function computeClosestPointsBetweenLines(C1, A1, C2, A2) {
@@ -2421,6 +2535,25 @@ export class MeasurementTool {
     const ad = mesh.userData.adaptive;
 
     const wpp = this.getWorldUnitsPerPixel(ad.worldPoint);
+
+    // Adaptive Normal vector arrow: adapts to zoom (screen pixels) and caps to face dimensions
+    if (ad.type === 'arrow') {
+      let targetLen = wpp * (ad.targetPixels || 34.0);
+
+      // Proportionally adapt to face size: arrow never exceeds the face's minimum span
+      if (ad.featureLength > 0 && ad.maxRatio > 0) {
+        targetLen = Math.min(targetLen, ad.featureLength * ad.maxRatio);
+      }
+
+      const minW = ad.minWorld !== undefined ? ad.minWorld : 0.06;
+      const maxW = ad.maxWorld !== undefined ? ad.maxWorld : 14.0;
+      targetLen = Math.max(minW, Math.min(maxW, targetLen));
+
+      const s = targetLen / (ad.baseLength || 10.0);
+      mesh.scale.set(s, s, s);
+      return;
+    }
+
     let targetR = wpp * (ad.targetPixels || 2.0);
 
     // Dynamic capping based on feature size (edge length, hole radius, etc.)
@@ -5111,6 +5244,8 @@ export class MeasurementTool {
     group.name = isHover ? 'hoverFaceHighlight' : `faceHighlight_${stepNumber}`;
     const scale = this.getModelScale();
 
+    const { span: faceSpan, minSpan: faceMinSpan } = getFaceDimensions(faceData);
+
     // 1. Glowing Face Mesh overlay (exact CAD face triangles)
     if (faceData.faceGeometry) {
       const faceMat = new THREE.MeshBasicMaterial({
@@ -5131,19 +5266,36 @@ export class MeasurementTool {
     }
 
     // 2. Boundary contour lines (outer perimeter and inner holes)
+    // Adapts dynamically to zoom (target pixels) and strictly caps to face size so borders never look gigantic
     if (faceData.boundarySegments && faceData.boundarySegments.length > 0 && faceData.boundarySegments.length <= 600) {
       const borderGroup = new THREE.Group();
-      const r = isHover ? 0.55 : 0.85;
+      borderGroup.name = 'faceBorderGroup';
       for (let i = 0; i < faceData.boundarySegments.length; i += 2) {
         const p1 = faceData.boundarySegments[i];
         const p2 = faceData.boundarySegments[i + 1];
-        borderGroup.add(createThickLineMesh(p1, p2, r, colorHex, !this.xray, true));
+        const segLen = p1.distanceTo(p2);
+        if (segLen < 1e-4) continue;
+        const mid = new THREE.Vector3().addVectors(p1, p2).multiplyScalar(0.5);
+        const rod = createThickLineMesh(p1, p2, 1.0, colorHex, !this.xray, true);
+        rod.renderOrder = isHover ? 3009 : 3012;
+        rod.userData.adaptive = {
+          type: 'rod',
+          worldPoint: mid,
+          featureLength: Math.min(segLen, faceMinSpan),
+          targetPixels: isHover ? 1.2 : 1.6,
+          maxRatio: 0.025, // At most 2.5% of min feature radius (5% diameter)
+          minWorld: 0.008,
+          maxWorld: 0.8,
+          baseRadius: 1.0
+        };
+        this.updateAdaptiveMesh(rod);
+        borderGroup.add(rod);
       }
       group.add(borderGroup);
     } else if (faceData.boundaryGeometry) {
       const borderMat = new THREE.LineBasicMaterial({
         color: colorHex,
-        linewidth: 2.0,
+        linewidth: 1.5,
         depthTest: !this.xray,
         polygonOffset: true,
         polygonOffsetFactor: -4,
@@ -5174,34 +5326,20 @@ export class MeasurementTool {
       pin.userData.adaptive = {
         type: 'sphere',
         worldPoint: point.clone(),
-        targetPixels: 3.5,
-        minWorld: 0.03,
-        maxWorld: 1.5,
+        featureLength: faceMinSpan,
+        targetPixels: 3.0,
+        maxRatio: 0.08, // At most 8% of faceMinSpan radius (16% diameter)
+        minWorld: 0.015,
+        maxWorld: 1.2,
         baseRadius: 1.0
       };
       this.updateAdaptiveMesh(pin);
       group.add(pin);
 
-      // Normal vector arrow
-      const arrowLen = 8.0;
-      const arrowTip = point.clone().addScaledVector(normal, arrowLen);
-      group.add(createThickLineMesh(point, arrowTip, 0.55, colorHex, !this.xray, true));
-
-      const coneGeom = new THREE.ConeGeometry(1.2, 3.2, 16);
-      const coneMat = new THREE.MeshBasicMaterial({
-        color: colorHex,
-        depthTest: !this.xray,
-        depthWrite: false,
-        polygonOffset: true,
-        polygonOffsetFactor: -5,
-        polygonOffsetUnits: -5
-      });
-      const cone = new THREE.Mesh(coneGeom, coneMat);
-      cone.position.copy(arrowTip);
-      const coneQuat = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), normal);
-      cone.quaternion.copy(coneQuat);
-      cone.renderOrder = 3017;
-      group.add(cone);
+      // Adaptive Normal vector arrow: adapts to camera zoom and strictly capped by face size
+      const arrowGroup = createAdaptiveArrowGroup(point, normal, colorHex, faceSpan, faceMinSpan, !this.xray, 3017);
+      this.updateAdaptiveMesh(arrowGroup);
+      group.add(arrowGroup);
     }
 
     return this.applySectionClipping(group);
@@ -5369,34 +5507,20 @@ export class MeasurementTool {
     pin.userData.adaptive = {
       type: 'sphere',
       worldPoint: point.clone(),
-      targetPixels: 3.5,
-      minWorld: 0.03,
-      maxWorld: 1.5,
+      featureLength: planeSize,
+      targetPixels: 3.2,
+      maxRatio: 0.08,
+      minWorld: 0.02,
+      maxWorld: 1.2,
       baseRadius: 1.0
     };
     this.updateAdaptiveMesh(pin);
     group.add(pin);
 
-    // 4. Normal vector arrow indicating plane orientation
-    const arrowLen = 8.0;
-    const arrowTip = point.clone().addScaledVector(normal, arrowLen);
-    group.add(createThickLineMesh(point, arrowTip, 0.55, colorHex, !this.xray, true));
-
-    const coneGeom = new THREE.ConeGeometry(1.2, 3.2, 16);
-    const coneMat = new THREE.MeshBasicMaterial({
-      color: colorHex,
-      depthTest: !this.xray,
-      depthWrite: false,
-      polygonOffset: true,
-      polygonOffsetFactor: -5,
-      polygonOffsetUnits: -5
-    });
-    const cone = new THREE.Mesh(coneGeom, coneMat);
-    cone.position.copy(arrowTip);
-    const coneQuat = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), normal);
-    cone.quaternion.copy(coneQuat);
-    cone.renderOrder = 3014;
-    group.add(cone);
+    // 4. Adaptive Normal vector arrow indicating plane orientation
+    const arrowGroup = createAdaptiveArrowGroup(point, normal, colorHex, planeSize, planeSize, !this.xray, 3014);
+    this.updateAdaptiveMesh(arrowGroup);
+    group.add(arrowGroup);
 
     this.selectionGroup.add(this.applySectionClipping(group));
   }
@@ -5486,9 +5610,20 @@ export class MeasurementTool {
         if (!plane || plane.distanceToPoint(P1) >= -0.005) {
           const extDist = P1.distanceTo(Q1);
           if (extDist > 0.5) {
-            const extLine = createThickLineMesh(P1, Q1, 0.55, COLOR_ACCENT, !this.xray, true);
+            const extLine = createThickLineMesh(P1, Q1, 1.0, COLOR_ACCENT, !this.xray, true);
             extLine.name = 'extLine';
             extLine.renderOrder = 3019;
+            extLine.userData.adaptive = {
+              type: 'rod',
+              worldPoint: new THREE.Vector3().addVectors(P1, Q1).multiplyScalar(0.5),
+              featureLength: extDist,
+              targetPixels: 1.4,
+              maxRatio: 0.025,
+              minWorld: 0.015,
+              maxWorld: 1.0,
+              baseRadius: 1.0
+            };
+            this.updateAdaptiveMesh(extLine);
             group.add(extLine);
           }
         }
@@ -5506,8 +5641,19 @@ export class MeasurementTool {
         }];
       } else {
         // Coplanar faces: connecting rod between P1 and P2
-        const coplanarLine = createThickLineMesh(P1, P2, 0.85, this.getDimensionColor(), !this.xray, true);
+        const coplanarLine = createThickLineMesh(P1, P2, 1.0, this.getDimensionColor(), !this.xray, true);
         coplanarLine.name = 'dimRod';
+        coplanarLine.userData.adaptive = {
+          type: 'rod',
+          worldPoint: new THREE.Vector3().addVectors(P1, P2).multiplyScalar(0.5),
+          featureLength: directDist,
+          targetPixels: 1.8,
+          maxRatio: 0.025,
+          minWorld: 0.015,
+          maxWorld: 1.2,
+          baseRadius: 1.0
+        };
+        this.updateAdaptiveMesh(coplanarLine);
         group.add(coplanarLine);
 
         const mid = new THREE.Vector3().addVectors(P1, P2).multiplyScalar(0.5);

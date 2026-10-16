@@ -49,7 +49,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
             :style="'background-color: rgba(var(--v-theme-surface), 0.95); color: rgb(var(--v-theme-on-surface)); border: 1px solid rgba(var(--v-theme-on-surface), 0.15);'"
           >
             <v-icon :color="'on-surface'">
-              {{ navigationStyle === 'touchpad' ? 'mdi-laptop' : (navigationStyle === 'cad' ? 'mdi-cube-outline' : (navigationStyle === 'blender' ? 'mdi-blender-software' : 'mdi-axis-arrow')) }}
+              {{ navigationStyle === 'orbit' ? 'mdi-axis-arrow' : (navigationStyle === 'touchpad' ? 'mdi-laptop' : (navigationStyle === 'cad' ? 'mdi-cube-outline' : (navigationStyle === 'blender' ? 'mdi-blender-software' : 'mdi-rotate-3d-variant'))) }}
             </v-icon>
             <v-tooltip activator="parent" location="top">
               3D Navigation: {{ navStyleTitle }} (click to change style)
@@ -66,35 +66,13 @@ SPDX-License-Identifier: AGPL-3.0-or-later
             <v-btn icon="mdi-close" variant="text" size="x-small" @click="navMenuOpen = false" />
           </div>
           <div class="px-3 pb-2 text-caption text-medium-emphasis">
-            Select camera navigation mode (FreeCAD style)
+            Select camera navigation mode (CAD Turntable / FreeCAD)
           </div>
 
           <v-divider class="mb-1" />
 
           <v-list density="compact" nav class="pa-1">
-            <!-- 1. Touchpad (FreeCAD) -->
-            <v-list-item
-              :active="navigationStyle === 'touchpad'"
-              color="primary"
-              rounded="md"
-              class="mb-1"
-              @click="setNavStyle('touchpad')"
-            >
-              <template v-slot:prepend>
-                <v-icon :color="navigationStyle === 'touchpad' ? 'primary' : undefined">mdi-laptop</v-icon>
-              </template>
-              <v-list-item-title class="font-weight-bold text-body-2 d-flex align-center justify-space-between">
-                <span>Touchpad (FreeCAD)</span>
-                <v-chip size="x-small" color="primary" variant="tonal" class="ml-2 font-weight-bold">Recommended</v-chip>
-              </v-list-item-title>
-              <v-list-item-subtitle class="text-caption mt-1" style="line-height: 1.35; white-space: normal;">
-                <span class="font-weight-medium text-primary">Shift + Drag:</span> Pan<br/>
-                <span class="font-weight-medium text-primary">Alt + Drag:</span> Orbit (Rotate)<br/>
-                <span class="text-medium-emphasis">Wheel: Zoom | Click: Select / Measure</span>
-              </v-list-item-subtitle>
-            </v-list-item>
-
-            <!-- 2. Standard (Three.js) -->
+            <!-- 1. CAD Turntable (FreeCAD / Estándar) - Default & Recommended -->
             <v-list-item
               :active="navigationStyle === 'orbit'"
               color="primary"
@@ -105,17 +83,40 @@ SPDX-License-Identifier: AGPL-3.0-or-later
               <template v-slot:prepend>
                 <v-icon :color="navigationStyle === 'orbit' ? 'primary' : undefined">mdi-axis-arrow</v-icon>
               </template>
-              <v-list-item-title class="font-weight-medium text-body-2">
-                Standard / Orbit (Three.js)
+              <v-list-item-title class="font-weight-bold text-body-2 d-flex align-center justify-space-between">
+                <span>CAD Turntable (FreeCAD)</span>
+                <v-chip size="x-small" color="primary" variant="tonal" class="ml-2 font-weight-bold">Recomendado</v-chip>
               </v-list-item-title>
               <v-list-item-subtitle class="text-caption mt-1" style="line-height: 1.35; white-space: normal;">
-                <span class="font-weight-medium">Left Drag:</span> Orbit (Rotate)<br/>
-                <span class="font-weight-medium">Shift or Right Drag:</span> Pan<br/>
-                <span class="text-medium-emphasis">Wheel: Zoom | Click: Select</span>
+                <span class="font-weight-medium text-primary">Left Drag:</span> Giro plato giratorio (eje Z fijo, horizonte nivelado)<br/>
+                <span class="font-weight-medium text-primary">Shift o Clic Derecho:</span> Pan (Desplazar)<br/>
+                <span class="text-medium-emphasis">Rueda o Botón Central: Zoom / Pan | Clic: Seleccionar</span>
               </v-list-item-subtitle>
             </v-list-item>
 
-            <!-- 3. CAD (FreeCAD / OpenCASCADE) -->
+            <!-- 2. Touchpad (FreeCAD) -->
+            <v-list-item
+              :active="navigationStyle === 'touchpad'"
+              color="primary"
+              rounded="md"
+              class="mb-1"
+              @click="setNavStyle('touchpad')"
+            >
+              <template v-slot:prepend>
+                <v-icon :color="navigationStyle === 'touchpad' ? 'primary' : undefined">mdi-laptop</v-icon>
+              </template>
+              <v-list-item-title class="font-weight-medium text-body-2 d-flex align-center justify-space-between">
+                <span>Touchpad (FreeCAD)</span>
+                <v-chip size="x-small" color="primary" variant="tonal" class="ml-2 font-weight-bold">Giro Infinito</v-chip>
+              </v-list-item-title>
+              <v-list-item-subtitle class="text-caption mt-1" style="line-height: 1.35; white-space: normal;">
+                <span class="font-weight-medium text-primary">Alt + Mover o Clic Derecho:</span> Giro infinito 360° continuo (sin límites)<br/>
+                <span class="font-weight-medium text-primary">Shift + Mover:</span> Pan (Desplazar)<br/>
+                <span class="text-medium-emphasis">Rueda: Zoom | Clic: Seleccionar / Medir</span>
+              </v-list-item-subtitle>
+            </v-list-item>
+
+            <!-- 3. CAD Clásico (FreeCAD / OpenCASCADE) -->
             <v-list-item
               :active="navigationStyle === 'cad'"
               color="primary"
@@ -127,12 +128,12 @@ SPDX-License-Identifier: AGPL-3.0-or-later
                 <v-icon :color="navigationStyle === 'cad' ? 'primary' : undefined">mdi-cube-outline</v-icon>
               </template>
               <v-list-item-title class="font-weight-medium text-body-2">
-                CAD (FreeCAD / OpenCASCADE)
+                CAD Clásico (FreeCAD / OpenCASCADE)
               </v-list-item-title>
               <v-list-item-subtitle class="text-caption mt-1" style="line-height: 1.35; white-space: normal;">
-                <span class="font-weight-medium">Middle Button:</span> Pan<br/>
-                <span class="font-weight-medium">Middle + Left Click:</span> Orbit (Rotate)<br/>
-                <span class="text-medium-emphasis">Wheel: Zoom | Left Click: Select</span>
+                <span class="font-weight-medium">Botón Central:</span> Pan<br/>
+                <span class="font-weight-medium">Botón Central + Clic Izquierdo:</span> Giro plato giratorio<br/>
+                <span class="text-medium-emphasis">Rueda: Zoom | Clic Izquierdo: Seleccionar</span>
               </v-list-item-subtitle>
             </v-list-item>
 
@@ -141,6 +142,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
               :active="navigationStyle === 'blender'"
               color="primary"
               rounded="md"
+              class="mb-1"
               @click="setNavStyle('blender')"
             >
               <template v-slot:prepend>
@@ -150,12 +152,68 @@ SPDX-License-Identifier: AGPL-3.0-or-later
                 Blender
               </v-list-item-title>
               <v-list-item-subtitle class="text-caption mt-1" style="line-height: 1.35; white-space: normal;">
-                <span class="font-weight-medium">Middle Button:</span> Orbit (Rotate)<br/>
-                <span class="font-weight-medium">Shift + Middle:</span> Pan<br/>
-                <span class="text-medium-emphasis">Wheel: Zoom | Left Click: Select</span>
+                <span class="font-weight-medium">Botón Central:</span> Giro plato giratorio<br/>
+                <span class="font-weight-medium">Shift + Botón Central:</span> Pan<br/>
+                <span class="text-medium-emphasis">Rueda: Zoom | Clic Izquierdo: Seleccionar</span>
+              </v-list-item-subtitle>
+            </v-list-item>
+
+            <!-- 5. Trackball (Giro Libre 360°) -->
+            <v-list-item
+              :active="navigationStyle === 'trackball'"
+              color="primary"
+              rounded="md"
+              @click="setNavStyle('trackball')"
+            >
+              <template v-slot:prepend>
+                <v-icon :color="navigationStyle === 'trackball' ? 'primary' : undefined">mdi-rotate-3d-variant</v-icon>
+              </template>
+              <v-list-item-title class="font-weight-medium text-body-2">
+                Trackball (Giro Libre 360°)
+              </v-list-item-title>
+              <v-list-item-subtitle class="text-caption mt-1" style="line-height: 1.35; white-space: normal;">
+                <span class="font-weight-medium">Left Drag:</span> Rotación esférica continua (sin bloqueo de eje Z)<br/>
+                <span class="font-weight-medium">Shift o Clic Derecho:</span> Pan<br/>
+                <span class="text-medium-emphasis">Rueda: Zoom</span>
               </v-list-item-subtitle>
             </v-list-item>
           </v-list>
+
+          <v-divider class="my-1" />
+          <div class="px-3 py-1 d-flex align-center justify-space-between" style="cursor: pointer;" @click="toggleInvertY">
+            <div class="d-flex align-center">
+              <v-icon size="small" class="mr-2" :color="invertY ? 'primary' : 'medium-emphasis'">mdi-swap-vertical</v-icon>
+              <div>
+                <div class="text-caption font-weight-medium">Invertir eje vertical (arriba/abajo)</div>
+                <div class="text-caption text-medium-emphasis" style="font-size: 11px;">Giro natural CAD</div>
+              </div>
+            </div>
+            <v-switch
+              v-model="invertY"
+              color="primary"
+              density="compact"
+              hide-details
+              @click.stop="toggleInvertY"
+            />
+          </div>
+
+          <v-divider class="my-1" />
+          <div class="px-3 py-1 d-flex align-center justify-space-between" style="cursor: pointer;" @click="toggleShowPivotAlways">
+            <div class="d-flex align-center">
+              <v-icon size="small" class="mr-2" :color="showPivotAlways ? 'primary' : 'medium-emphasis'">mdi-target</v-icon>
+              <div>
+                <div class="text-caption font-weight-medium">Mostrar siempre punto de pivote</div>
+                <div class="text-caption text-medium-emphasis" style="font-size: 11px;">Esfera roja 3D permanente</div>
+              </div>
+            </div>
+            <v-switch
+              v-model="showPivotAlways"
+              color="primary"
+              density="compact"
+              hide-details
+              @click.stop="toggleShowPivotAlways"
+            />
+          </div>
         </v-card>
       </v-menu>
 
@@ -519,7 +577,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
                 </v-btn-toggle>
               </div>
 
-              <!-- Color Palette: Pastel (default) or Vivid -->
+              <!-- Color Palette: Unified (CAD Fast 60fps), Pastel, or Vivid -->
               <div class="d-flex justify-space-between align-center my-1">
                 <span class="text-caption text-medium-emphasis">TONALITY</span>
                 <v-btn-toggle
@@ -529,6 +587,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
                   color="primary"
                   @update:model-value="applySection"
                 >
+                  <v-btn value="unified" size="x-small">Unified</v-btn>
                   <v-btn value="pastel" size="x-small">Pastel</v-btn>
                   <v-btn value="vivid" size="x-small">Vivid</v-btn>
                 </v-btn-toggle>
@@ -538,13 +597,13 @@ SPDX-License-Identifier: AGPL-3.0-or-later
               <div v-if="sectionHatchStyle !== 'solid'" class="mt-2">
                 <div class="d-flex justify-space-between align-center mb-1">
                   <span class="text-caption text-medium-emphasis">HATCH SCALE</span>
-                  <span class="text-caption font-weight-bold">{{ Number(sectionHatchDensity).toFixed(1) }}x</span>
+                  <span class="text-caption font-weight-bold">{{ Number(sectionHatchDensity).toFixed(2) }}x</span>
                 </div>
                 <v-slider
                   v-model="sectionHatchDensity"
-                  :min="0.5"
+                  :min="0.1"
                   :max="3.0"
-                  :step="0.25"
+                  :step="0.05"
                   density="compact"
                   color="primary"
                   hide-details
@@ -1071,7 +1130,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
             <!-- Isolate / Exit isolate -->
             <v-list-item
               :prepend-icon="contextMenu.isIsolated ? 'mdi-eye-off-outline' : 'mdi-select-compare'"
-              :title="contextMenu.isIsolated ? 'Exit isolate' : 'Isolate part'"
+              :title="contextMenu.isIsolated ? 'Exit isolate' : (viewer && viewer.selectedObjs && viewer.selectedObjs.length > 1 ? 'Isolate selected (' + viewer.selectedObjs.length + ')' : 'Isolate part')"
               @click="contextMenu.isIsolated ? restoreIsolation() : isolatePart(contextMenu.modelObject)"
             />
 
@@ -1091,6 +1150,13 @@ SPDX-License-Identifier: AGPL-3.0-or-later
               prepend-icon="mdi-crosshairs-gps"
               title="Focus in view"
               @click="zoomToPart(contextMenu.modelObject)"
+            />
+
+            <!-- Set rotation pivot here -->
+            <v-list-item
+              prepend-icon="mdi-record-circle-outline"
+              title="Set pivot here"
+              @click="setPivotToPart(contextMenu.modelObject, contextMenu.hitPoint)"
             />
           </v-list>
 
@@ -1370,7 +1436,7 @@ export default {
     sectionShowHatch: true,
     sectionHatchStyle: 'diagonal',
     sectionHatchDensity: 1.0,
-    sectionPaletteMode: 'pastel',
+    sectionPaletteMode: 'unified',
     sectionMin: -100,
     sectionMax: 100,
     sectionStep: 0.5,
@@ -1394,6 +1460,7 @@ export default {
       x: 0,
       y: 0,
       modelObject: null,
+      hitPoint: null,
       targetName: '',
       targetType: '',
       colorHex: '#00e5ff',
@@ -1404,7 +1471,16 @@ export default {
     },
     partPropertiesDialog: false,
     selectedPartProps: null,
-    navigationStyle: (typeof localStorage !== 'undefined' && localStorage.getItem('ondsel_nav_style')) || 'touchpad',
+    navigationStyle: (() => {
+      if (typeof localStorage === 'undefined') return 'orbit';
+      const stored = localStorage.getItem('ondsel_nav_style');
+      if (stored === 'trackball' && !localStorage.getItem('ondsel_nav_style_explicit_trackball')) {
+        return 'orbit';
+      }
+      return stored || 'orbit';
+    })(),
+    invertY: (typeof localStorage !== 'undefined' && localStorage.getItem('ondsel_invert_y_v2') !== null) ? localStorage.getItem('ondsel_invert_y_v2') === 'true' : false,
+    showPivotAlways: (typeof localStorage !== 'undefined' && localStorage.getItem('ondsel_show_pivot_always') === 'true') || false,
     navMenuOpen: false,
     measurePanelPos: { x: null, y: null },
     sectionPanelPos: { x: null, y: null },
@@ -1429,10 +1505,12 @@ export default {
     },
     navStyleTitle() {
       switch (this.navigationStyle) {
+        case 'orbit': return 'CAD Turntable (FreeCAD)';
         case 'touchpad': return 'Touchpad (FreeCAD)';
-        case 'cad': return 'CAD (FreeCAD)';
+        case 'cad': return 'CAD Clásico (FreeCAD)';
         case 'blender': return 'Blender';
-        default: return 'Standard / Orbit';
+        case 'trackball': return 'Trackball (Giro Libre 360°)';
+        default: return 'CAD Turntable (FreeCAD)';
       }
     },
     visibleMeasurementBadges() {
@@ -1476,19 +1554,29 @@ export default {
   },
   methods: {
     handleKeyUp(e) {
-      if (e.key === 'Alt' || e.key === 'Shift') {
-        this.isNavModifierActive = (e.altKey || e.shiftKey);
+      const shift = typeof e.getModifierState === 'function' ? e.getModifierState('Shift') : !!e.shiftKey;
+      const alt = typeof e.getModifierState === 'function' ? e.getModifierState('Alt') : !!e.altKey;
+      this.isNavModifierActive = (shift || alt);
+      if (!this.isNavModifierActive && this.viewer && typeof this.viewer.resetModifiers === 'function') {
+        this.viewer.resetModifiers();
       }
     },
     handleBlur() {
       this.isNavModifierActive = false;
       this.isViewerNavigating = false;
+      if (this.viewer && typeof this.viewer.resetModifiers === 'function') {
+        this.viewer.resetModifiers();
+      }
     },
     handleKeyDown(e) {
       if (e.key === 'Alt' || e.key === 'Shift') {
         this.isNavModifierActive = true;
       }
       if (e.key === 'Escape') {
+        this.isNavModifierActive = false;
+        if (this.viewer && typeof this.viewer.resetModifiers === 'function') {
+          this.viewer.resetModifiers();
+        }
         const tag = e.target && e.target.tagName ? e.target.tagName.toLowerCase() : '';
         if (tag === 'input' || tag === 'textarea' || tag === 'select') {
           return;
@@ -1591,7 +1679,20 @@ export default {
     },
 
     init(objUrl) {
+      if (!objUrl) return;
+      if (this.isLoaded && this.objUrl === objUrl) return;
+      if (this._isInitializing && this.objUrl === objUrl) return;
+      this._isInitializing = true;
       this.objUrl = objUrl;
+
+      if (this.viewer && this.viewer.renderer && this.viewer.renderer.domElement) {
+        try {
+          if (this.viewport3d && this.viewport3d.contains(this.viewer.renderer.domElement)) {
+            this.viewport3d.removeChild(this.viewer.renderer.domElement);
+          }
+        } catch (_) {}
+      }
+
       this.viewer = new Viewer(
         this.objUrl,
         this.viewerWidth,
@@ -1600,11 +1701,13 @@ export default {
         window,
         () => {
           this.isLoaded = true;
+          this._isInitializing = false;
           this.updateBounds();
           this.$emit('model:loaded', this.viewer);
         },
         object3d => this.$emit('object:clicked', object3d)
       );
+      window.viewer = this.viewer;
       this.viewer.onContextMenuCallback = this.handleContextMenu.bind(this);
       this.viewer.onNavigationChange = (isNavigating) => {
         this.isViewerNavigating = isNavigating;
@@ -1620,6 +1723,12 @@ export default {
       }
       if (typeof this.viewer.setNavigationStyle === 'function') {
         this.viewer.setNavigationStyle(this.navigationStyle);
+      }
+      if (typeof this.viewer.setInvertY === 'function') {
+        this.viewer.setInvertY(this.invertY);
+      }
+      if (typeof this.viewer.setShowPivotAlways === 'function') {
+        this.viewer.setShowPivotAlways(this.showPivotAlways);
       }
       this.viewport3d.appendChild(this.viewer.renderer.domElement);
     },
@@ -1739,6 +1848,11 @@ export default {
       this.navigationStyle = style;
       try {
         localStorage.setItem('ondsel_nav_style', style);
+        if (style === 'trackball') {
+          localStorage.setItem('ondsel_nav_style_explicit_trackball', 'true');
+        } else {
+          localStorage.removeItem('ondsel_nav_style_explicit_trackball');
+        }
       } catch (_) {}
       if (this.viewer && typeof this.viewer.setNavigationStyle === 'function') {
         this.viewer.setNavigationStyle(style);
@@ -1746,6 +1860,28 @@ export default {
       this.navMenuOpen = false;
       this.snackbarText = `3D Navigation: ${this.navStyleTitle}`;
       this.snackbar = true;
+    },
+
+    toggleInvertY() {
+      this.invertY = !this.invertY;
+      try {
+        localStorage.setItem('ondsel_invert_y_v2', this.invertY ? 'true' : 'false');
+      } catch (_) {}
+      if (this.viewer && typeof this.viewer.setInvertY === 'function') {
+        this.viewer.setInvertY(this.invertY);
+      }
+      this.showSnackbar(this.invertY ? 'Eje vertical: Invertido' : 'Eje vertical: Estándar (FreeCAD)');
+    },
+
+    toggleShowPivotAlways() {
+      this.showPivotAlways = !this.showPivotAlways;
+      try {
+        localStorage.setItem('ondsel_show_pivot_always', this.showPivotAlways ? 'true' : 'false');
+      } catch (_) {}
+      if (this.viewer && typeof this.viewer.setShowPivotAlways === 'function') {
+        this.viewer.setShowPivotAlways(this.showPivotAlways);
+      }
+      this.showSnackbar(this.showPivotAlways ? 'Punto de pivote: Siempre visible' : 'Punto de pivote: Visible al activar modo movimiento o giro');
     },
 
     toggleMeasurement() {
@@ -2045,11 +2181,12 @@ export default {
       this.snackbar = true;
     },
 
-    handleContextMenu({ clientX, clientY, modelObject }) {
+    handleContextMenu({ clientX, clientY, modelObject, hitPoint }) {
       this.contextMenu.x = clientX;
       this.contextMenu.y = clientY;
       this.contextMenu.modelObject = modelObject ? markRaw(modelObject) : null;
-      this.contextMenu.hasIsolatedActive = !!(this.viewer && this.viewer.isolatedObject);
+      this.contextMenu.hitPoint = hitPoint ? hitPoint.clone() : null;
+      this.contextMenu.hasIsolatedActive = !!(this.viewer && (this.viewer.isolatedObject || this.viewer.isolatedObjects));
 
       if (modelObject) {
         if (this.viewer && !this.viewer.selectedObjs.some(o => o.uuid === modelObject.uuid)) {
@@ -2062,7 +2199,10 @@ export default {
         this.contextMenu.targetName = modelObject.name || 'CAD Part';
         this.contextMenu.targetType = modelObject.GetType ? modelObject.GetType() : (modelObject.type || 'Shape');
         this.contextMenu.isVisible = modelObject.GetVisibility ? modelObject.GetVisibility() : true;
-        this.contextMenu.isIsolated = this.viewer ? !!(this.viewer.isolatedObject && this.viewer.isolatedObject.uuid === modelObject.uuid) : false;
+        this.contextMenu.isIsolated = this.viewer ? (
+          (this.viewer.isolatedObject && this.viewer.isolatedObject.uuid === modelObject.uuid) ||
+          (this.viewer.isolatedObjects && this.viewer.isolatedObjects.has(modelObject.uuid))
+        ) : false;
         this.contextMenu.currentOpacity = modelObject.opacityLevel !== undefined ? modelObject.opacityLevel : 1.0;
       } else {
         this.contextMenu.targetName = '';
@@ -2074,6 +2214,13 @@ export default {
 
     isolatePart(modelObject) {
       if (!this.viewer || !modelObject) return;
+      if (this.viewer.selectedObjs && this.viewer.selectedObjs.length > 1 && this.viewer.selectedObjs.some(o => o.uuid === modelObject.uuid)) {
+        const count = this.viewer.selectedObjs.length;
+        this.viewer.isolateObjects(this.viewer.selectedObjs);
+        this.contextMenu.show = false;
+        this.showSnackbar(`${count} parts isolated`);
+        return;
+      }
       this.viewer.isolateObject(modelObject);
       this.contextMenu.show = false;
       this.showSnackbar(`Part isolated: ${modelObject.name || 'CAD'}`);
@@ -2133,6 +2280,22 @@ export default {
       if (!this.viewer || !modelObject) return;
       this.viewer.fitCameraToObject(modelObject);
       this.contextMenu.show = false;
+    },
+
+    setPivotToPart(modelObject, hitPoint) {
+      if (!this.viewer) return;
+      if (hitPoint) {
+        this.viewer.setPivotPoint(hitPoint, true);
+      } else if (modelObject) {
+        const props = this.viewer.getObjectProperties(modelObject);
+        if (props && props.centerX !== undefined) {
+          const THREE = window.THREE || (this.viewer && this.viewer.camera ? this.viewer.camera.position.constructor : null);
+          const pt = { x: props.centerX, y: props.centerY, z: props.centerZ };
+          this.viewer.setPivotPoint(pt, true);
+        }
+      }
+      this.contextMenu.show = false;
+      this.showSnackbar(`Rotation pivot centered on ${modelObject ? (modelObject.name || 'part') : 'point'}`);
     },
 
     clearSelection() {

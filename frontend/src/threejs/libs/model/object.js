@@ -147,7 +147,7 @@ export class ModelObject3D
     }
 
     IsShapeType() {
-      return this.GetType() === ModelObjectType.Shape;
+      return this.GetType() === ModelObjectType.Shape || this.GetType() === ModelObjectType.Link;
     }
 
     GetVisibility() {
