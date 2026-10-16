@@ -347,9 +347,10 @@ const startExport = async (context) => {
       attributes: data.attributes || attributes,
       isSharedModel: context.params.query.isSharedModel,
       sharedModelId: params.sharedModelId || null,
+      selectedObjects: data.selectedObjects || [],
     }
   });
-  context.data = _.omit(data, ['shouldStartFCStdExport', 'shouldStartSTEPExport', 'shouldStartSTLExport', 'shouldStartOBJExport']);
+  context.data = _.omit(data, ['shouldStartFCStdExport', 'shouldStartSTEPExport', 'shouldStartSTLExport', 'shouldStartOBJExport', 'selectedObjects']);
   return context;
 }
 

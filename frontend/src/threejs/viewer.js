@@ -1744,6 +1744,42 @@ export class Viewer {
     this.lastSelectedObject = null;
   }
 
+  getSelectedObjects() {
+    return this.selectedObjs ? [...this.selectedObjs] : [];
+  }
+
+  getSelectedMeshes() {
+    const meshes = [];
+    const processed = new Set();
+    const collect = (obj) => {
+      if (!obj || processed.has(obj)) return;
+      processed.add(obj);
+      if (obj.meshes && obj.meshes.length > 0) {
+        for (const m of obj.meshes) {
+          if (m && m.isMesh) meshes.push(m);
+        }
+      }
+      if (obj.object3d) {
+        obj.object3d.traverse(node => {
+          if (node && node.isMesh && !meshes.includes(node)) {
+            meshes.push(node);
+          }
+        });
+      }
+      if (obj.children && obj.children.length > 0) {
+        for (const child of obj.children) {
+          collect(child);
+        }
+      }
+    };
+    if (this.selectedObjs) {
+      for (const obj of this.selectedObjs) {
+        collect(obj);
+      }
+    }
+    return [...new Set(meshes)];
+  }
+
   notifyVisibilityChange(modelObject = null) {
     if (this.sectionActive) {
       this.rebuildSectionCaps();
