@@ -65,8 +65,6 @@ export default {
   },
   data: () => ({
     viewer: null,
-    open: ['Objects'],
-    active: [],
     selectedObjsUuid: [],
     visibilityMap: {},
     visibilityVersion: 0,
@@ -101,7 +99,6 @@ export default {
   },
   computed: {
     model3d: vm => vm.viewer ? vm.viewer.model : null,
-    objects3d: vm => vm.viewer ? vm.viewer.model.objects3d : null,
     linkedObjects: vm => vm.viewer ? vm.viewer.importer.activeImporter?.document?.LinkedFiles() || {} : {},
     treeViewItems() {
       const self = this;
@@ -135,20 +132,10 @@ export default {
       }
       return data;
     },
-    activated() {
-      return this.model3d ? this.model3d.GetRootObjects().map(m => m.uuid) : [];
-    }
   },
   methods: {
     setViewer(viewer) {
       this.viewer = viewer;
-      if (viewer && viewer.onVisibilityChange) {
-        if (this._unsubVisibility) this._unsubVisibility();
-        this._unsubVisibility = viewer.onVisibilityChange(() => {
-          this.syncVisibilityMap();
-        });
-        this.syncVisibilityMap();
-      }
     },
     syncVisibilityMap() {
       if (!this.model3d) return;

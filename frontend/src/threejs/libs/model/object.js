@@ -64,6 +64,10 @@ export class ModelObject3D
     SetObject3d (object3d)
     {
         this.object3d = object3d;
+        if (object3d) {
+            object3d.userData = object3d.userData || {};
+            object3d.userData.modelObject = this;
+        }
     }
 
     PropertyGroupCount ()
@@ -91,11 +95,23 @@ export class ModelObject3D
 
     AddMesh (mesh)
     {
+        if (mesh) {
+            mesh.userData = mesh.userData || {};
+            mesh.userData.modelObject = this;
+        }
         this.meshes.push (mesh);
         return this.meshes.length - 1;
     }
 
     AddMeshes (meshes) {
+        if (meshes) {
+            for (const m of meshes) {
+                if (m) {
+                    m.userData = m.userData || {};
+                    m.userData.modelObject = this;
+                }
+            }
+        }
         this.meshes.push(...meshes);
         return this.meshes.length - 1;
     }

@@ -428,212 +428,156 @@ SPDX-License-Identifier: AGPL-3.0-or-later
         <v-expand-transition>
           <div v-show="!sectionPanelCollapsed">
             <v-card-text class="pt-2 pb-3">
-              <!-- MINIMALIST VIEW: axis toggle, slider and primary actions only -->
-              <template v-if="minimalistMode">
-                <v-btn-toggle
-                  v-model="sectionAxis"
-                  mandatory
-                  density="compact"
-                  color="primary"
-                  class="w-100 mb-2"
-                  @update:model-value="onAxisChange"
-                >
-                  <v-btn value="x" class="flex-grow-1" size="small">Plane X</v-btn>
-                  <v-btn value="y" class="flex-grow-1" size="small">Plane Y</v-btn>
-                  <v-btn value="z" class="flex-grow-1" size="small">Plane Z</v-btn>
-                </v-btn-toggle>
+              <!-- Cutting plane axis -->
+              <div v-if="!minimalistMode" class="text-caption font-weight-bold text-medium-emphasis mb-1">CUTTING PLANE</div>
+              <v-btn-toggle
+                v-model="sectionAxis"
+                mandatory
+                density="compact"
+                color="primary"
+                :class="minimalistMode ? 'w-100 mb-2' : 'w-100 mb-3'"
+                @update:model-value="onAxisChange"
+              >
+                <v-btn value="x" class="flex-grow-1" size="small">Plane X</v-btn>
+                <v-btn value="y" class="flex-grow-1" size="small">Plane Y</v-btn>
+                <v-btn value="z" class="flex-grow-1" size="small">Plane Z</v-btn>
+              </v-btn-toggle>
 
-                <div class="d-flex align-center justify-space-between mb-1">
-                  <span class="text-caption font-weight-medium text-medium-emphasis">Offset</span>
-                  <v-chip size="x-small" color="primary" variant="flat" class="font-weight-bold font-monospace">
-                    {{ Number(sectionOffset).toFixed(1) }} mm
-                  </v-chip>
-                </div>
-                <v-slider
-                  v-model="sectionOffset"
-                  :min="sectionMin"
-                  :max="sectionMax"
-                  :step="sectionStep"
-                  density="compact"
+              <!-- Position slider -->
+              <div class="d-flex justify-space-between align-center mb-1">
+                <span :class="minimalistMode ? 'text-caption font-weight-medium text-medium-emphasis' : 'text-caption font-weight-bold text-medium-emphasis'">
+                  {{ minimalistMode ? 'Offset' : 'OFFSET' }}
+                </span>
+                <v-chip size="x-small" color="primary" variant="flat" class="font-weight-bold font-monospace">
+                  {{ Number(sectionOffset).toFixed(1) }} mm
+                </v-chip>
+              </div>
+              <v-slider
+                v-model="sectionOffset"
+                :min="sectionMin"
+                :max="sectionMax"
+                :step="sectionStep"
+                density="compact"
+                color="primary"
+                hide-details
+                :class="minimalistMode ? 'mb-2' : 'mb-3'"
+                @update:model-value="onOffsetChange"
+              />
+
+              <!-- Invert / Center actions -->
+              <div :class="['d-flex justify-space-between align-center', { 'mb-2': !minimalistMode }]">
+                <v-btn
+                  :size="minimalistMode ? 'x-small' : 'small'"
+                  :variant="sectionInvert ? 'flat' : 'outlined'"
+                  :color="sectionInvert ? 'primary' : undefined"
+                  prepend-icon="mdi-swap-horizontal"
+                  @click="toggleInvert"
+                >
+                  {{ minimalistMode ? 'Invert' : 'Invert cut' }}
+                </v-btn>
+                <v-btn
+                  :size="minimalistMode ? 'x-small' : 'small'"
+                  variant="text"
+                  prepend-icon="mdi-restart"
+                  @click="resetToCenter"
+                >
+                  Center
+                </v-btn>
+                <v-btn
+                  v-if="minimalistMode"
+                  size="x-small"
+                  variant="text"
                   color="primary"
+                  prepend-icon="mdi-tune"
+                  @click="toggleMinimalistMode"
+                >
+                  + Settings
+                </v-btn>
+              </div>
+
+              <!-- FULL VIEW: advanced cutting controls -->
+              <template v-if="!minimalistMode">
+                <v-divider class="my-2"></v-divider>
+
+                <v-checkbox
+                  v-model="sectionShowHatch"
+                  label="Cross-section hatch"
+                  density="compact"
                   hide-details
-                  class="mb-2"
-                  @update:model-value="onOffsetChange"
-                />
-
-                <div class="d-flex justify-space-between align-center">
-                  <v-btn
-                    size="x-small"
-                    :variant="sectionInvert ? 'flat' : 'outlined'"
-                    :color="sectionInvert ? 'primary' : undefined"
-                    prepend-icon="mdi-swap-horizontal"
-                    @click="toggleInvert"
-                  >
-                    Invert
-                  </v-btn>
-                  <v-btn
-                    size="x-small"
-                    variant="text"
-                    prepend-icon="mdi-restart"
-                    @click="resetToCenter"
-                  >
-                    Center
-                  </v-btn>
-                  <v-btn
-                    size="x-small"
-                    variant="text"
-                    color="primary"
-                    prepend-icon="mdi-tune"
-                    @click="toggleMinimalistMode"
-                  >
-                    + Settings
-                  </v-btn>
-                </div>
-              </template>
-
-              <!-- FULL VIEW: all advanced cutting controls -->
-              <template v-else>
-                <!-- Cutting plane axis -->
-          <div class="text-caption font-weight-bold text-medium-emphasis mb-1">CUTTING PLANE</div>
-          <v-btn-toggle
-            v-model="sectionAxis"
-            mandatory
-            density="compact"
-            color="primary"
-            class="w-100 mb-3"
-            @update:model-value="onAxisChange"
-          >
-            <v-btn value="x" class="flex-grow-1" size="small">Plane X</v-btn>
-            <v-btn value="y" class="flex-grow-1" size="small">Plane Y</v-btn>
-            <v-btn value="z" class="flex-grow-1" size="small">Plane Z</v-btn>
-          </v-btn-toggle>
-
-          <!-- Position slider -->
-          <div class="d-flex justify-space-between align-center mb-1">
-            <span class="text-caption font-weight-bold text-medium-emphasis">OFFSET</span>
-            <v-chip size="x-small" color="primary" variant="flat">
-              {{ Number(sectionOffset).toFixed(1) }} mm
-            </v-chip>
-          </div>
-          <v-slider
-            v-model="sectionOffset"
-            :min="sectionMin"
-            :max="sectionMax"
-            :step="sectionStep"
-            density="compact"
-            color="primary"
-            hide-details
-            class="mb-3"
-            @update:model-value="onOffsetChange"
-          ></v-slider>
-
-          <!-- Invert / Center actions -->
-          <div class="d-flex justify-space-between align-center mb-2">
-            <v-btn
-              size="small"
-              :variant="sectionInvert ? 'flat' : 'outlined'"
-              :color="sectionInvert ? 'primary' : undefined"
-              prepend-icon="mdi-swap-horizontal"
-              @click="toggleInvert"
-            >
-              Invert cut
-            </v-btn>
-            <v-btn
-              size="small"
-              variant="text"
-              prepend-icon="mdi-restart"
-              @click="resetToCenter"
-            >
-              Center
-            </v-btn>
-          </div>
-
-          <!-- Technical cross-section hatch -->
-          <v-divider class="my-2"></v-divider>
-
-          <v-checkbox
-            v-model="sectionShowHatch"
-            label="Cross-section hatch"
-            density="compact"
-            hide-details
-            color="primary"
-            @update:model-value="applySection"
-          ></v-checkbox>
-
-          <v-fade-transition>
-            <div v-if="sectionShowHatch" class="mb-2 pl-1 pr-1">
-              <div class="d-flex justify-space-between align-center my-1">
-                <span class="text-caption text-medium-emphasis">HATCH PATTERN</span>
-                <v-btn-toggle
-                  v-model="sectionHatchStyle"
-                  mandatory
-                  density="compact"
                   color="primary"
                   @update:model-value="applySection"
-                >
-                  <v-btn value="diagonal" size="x-small">45° ANSI</v-btn>
-                  <v-btn value="cross" size="x-small">Cross</v-btn>
-                  <v-btn value="solid" size="x-small">Solid</v-btn>
-                </v-btn-toggle>
-              </div>
+                ></v-checkbox>
 
-              <!-- Color Palette: Unified (CAD Fast 60fps), Pastel, or Vivid -->
-              <div class="d-flex justify-space-between align-center my-1">
-                <span class="text-caption text-medium-emphasis">TONALITY</span>
-                <v-btn-toggle
-                  v-model="sectionPaletteMode"
-                  mandatory
-                  density="compact"
-                  color="primary"
-                  @update:model-value="applySection"
-                >
-                  <v-btn value="unified" size="x-small">Unified</v-btn>
-                  <v-btn value="pastel" size="x-small">Pastel</v-btn>
-                  <v-btn value="vivid" size="x-small">Vivid</v-btn>
-                </v-btn-toggle>
-              </div>
+                <v-fade-transition>
+                  <div v-if="sectionShowHatch" class="mb-2 pl-1 pr-1">
+                    <div class="d-flex justify-space-between align-center my-1">
+                      <span class="text-caption text-medium-emphasis">HATCH PATTERN</span>
+                      <v-btn-toggle
+                        v-model="sectionHatchStyle"
+                        mandatory
+                        density="compact"
+                        color="primary"
+                        @update:model-value="applySection"
+                      >
+                        <v-btn value="diagonal" size="x-small">45° ANSI</v-btn>
+                        <v-btn value="cross" size="x-small">Cross</v-btn>
+                        <v-btn value="solid" size="x-small">Solid</v-btn>
+                      </v-btn-toggle>
+                    </div>
 
-              <!-- Hatch line spacing / scale slider -->
-              <div v-if="sectionHatchStyle !== 'solid'" class="mt-2">
-                <div class="d-flex justify-space-between align-center mb-1">
-                  <span class="text-caption text-medium-emphasis">HATCH SCALE</span>
-                  <span class="text-caption font-weight-bold">{{ Number(sectionHatchDensity).toFixed(2) }}x</span>
-                </div>
-                <v-slider
-                  v-model="sectionHatchDensity"
-                  :min="0.1"
-                  :max="3.0"
-                  :step="0.05"
+                    <div class="d-flex justify-space-between align-center my-1">
+                      <span class="text-caption text-medium-emphasis">TONALITY</span>
+                      <v-btn-toggle
+                        v-model="sectionPaletteMode"
+                        mandatory
+                        density="compact"
+                        color="primary"
+                        @update:model-value="applySection"
+                      >
+                        <v-btn value="unified" size="x-small">Unified</v-btn>
+                        <v-btn value="pastel" size="x-small">Pastel</v-btn>
+                        <v-btn value="vivid" size="x-small">Vivid</v-btn>
+                      </v-btn-toggle>
+                    </div>
+
+                    <div v-if="sectionHatchStyle !== 'solid'" class="mt-2">
+                      <div class="d-flex justify-space-between align-center mb-1">
+                        <span class="text-caption text-medium-emphasis">HATCH SCALE</span>
+                        <span class="text-caption font-weight-bold">{{ Number(sectionHatchDensity).toFixed(2) }}x</span>
+                      </div>
+                      <v-slider
+                        v-model="sectionHatchDensity"
+                        :min="0.1"
+                        :max="3.0"
+                        :step="0.05"
+                        density="compact"
+                        color="primary"
+                        hide-details
+                        @update:model-value="applySection"
+                      ></v-slider>
+                    </div>
+                  </div>
+                </v-fade-transition>
+
+                <v-checkbox
+                  v-model="sectionShowPlane"
+                  label="Show 3D guide plane"
                   density="compact"
-                  color="primary"
                   hide-details
+                  color="primary"
                   @update:model-value="applySection"
-                ></v-slider>
-              </div>
-            </div>
-          </v-fade-transition>
+                ></v-checkbox>
 
-          <!-- 3D visual guide plane -->
-          <v-checkbox
-            v-model="sectionShowPlane"
-            label="Show 3D guide plane"
-            density="compact"
-            hide-details
-            color="primary"
-            @update:model-value="applySection"
-          ></v-checkbox>
+                <v-checkbox
+                  v-model="sectionShowGizmo"
+                  label="3D Gizmo (Cut manipulator)"
+                  density="compact"
+                  hide-details
+                  color="primary"
+                  @update:model-value="applySection"
+                ></v-checkbox>
 
-          <!-- On-screen 3D manipulator (Gizmo) -->
-          <v-checkbox
-            v-model="sectionShowGizmo"
-            label="3D Gizmo (Cut manipulator)"
-            density="compact"
-            hide-details
-            color="primary"
-            @update:model-value="applySection"
-          ></v-checkbox>
-
-          <div class="text-right mt-2">
+                <div class="text-right mt-2">
                   <v-btn
                     size="x-small"
                     variant="text"
@@ -756,29 +700,30 @@ SPDX-License-Identifier: AGPL-3.0-or-later
         <v-expand-transition>
           <div v-show="!measurePanelCollapsed">
             <v-card-text class="pt-2 pb-3">
-              <!-- MINIMALIST VIEW: mode, primary value and essential action only -->
-              <template v-if="minimalistMode">
-                <v-btn-toggle
-                  v-model="measureMode"
-                  mandatory
-                  density="compact"
-                  color="primary"
-                  class="w-100 mb-2"
-                  @update:model-value="onMeasureModeChange"
-                >
-                  <v-btn value="smart" class="flex-grow-1 px-1" size="x-small">Auto</v-btn>
-                  <v-btn value="planes" class="flex-grow-1 px-1" size="x-small">Planes</v-btn>
-                  <v-btn value="lines" class="flex-grow-1 px-1" size="x-small">Lines</v-btn>
-                  <v-btn value="radius" class="flex-grow-1 px-1" size="x-small">Radius</v-btn>
-                  <v-btn value="distance" class="flex-grow-1 px-1" size="x-small">3D</v-btn>
-                </v-btn-toggle>
+              <!-- Measurement mode -->
+              <div v-if="!minimalistMode" class="text-caption font-weight-bold text-medium-emphasis mb-1">MEASUREMENT TYPE</div>
+              <v-btn-toggle
+                v-model="measureMode"
+                mandatory
+                density="compact"
+                color="primary"
+                :class="minimalistMode ? 'w-100 mb-2' : 'w-100 mb-3'"
+                @update:model-value="onMeasureModeChange"
+              >
+                <v-btn value="smart" :class="minimalistMode ? 'flex-grow-1 px-1' : 'flex-grow-1'" :size="minimalistMode ? 'x-small' : 'small'">Auto</v-btn>
+                <v-btn value="planes" :class="minimalistMode ? 'flex-grow-1 px-1' : 'flex-grow-1'" :size="minimalistMode ? 'x-small' : 'small'">Planes</v-btn>
+                <v-btn value="lines" :class="minimalistMode ? 'flex-grow-1 px-1' : 'flex-grow-1'" :size="minimalistMode ? 'x-small' : 'small'">Lines</v-btn>
+                <v-btn value="radius" :class="minimalistMode ? 'flex-grow-1 px-1' : 'flex-grow-1'" :size="minimalistMode ? 'x-small' : 'small'">{{ minimalistMode ? 'Radius' : 'Radius / Ø' }}</v-btn>
+                <v-btn value="distance" :class="minimalistMode ? 'flex-grow-1 px-1' : 'flex-grow-1'" :size="minimalistMode ? 'x-small' : 'small'">3D</v-btn>
+              </v-btn-toggle>
 
-                <!-- Minimalist prompt when no measurement is active -->
-                <div
-                  v-if="!currentMeasurement"
-                  class="pa-2 rounded d-flex align-center justify-space-between mb-2"
-                  style="background-color: rgba(var(--v-theme-surface-soft), 0.85); border: 1px solid rgba(var(--v-theme-on-surface), 0.1);"
-                >
+              <!-- Interaction prompt / Selection status when no measurement is active -->
+              <div
+                v-if="!currentMeasurement"
+                :class="minimalistMode ? 'pa-2 rounded d-flex align-center justify-space-between mb-2' : 'pa-3 rounded mb-3'"
+                style="background-color: rgba(var(--v-theme-surface-soft), 0.85); border: 1px solid rgba(var(--v-theme-on-surface), 0.1); color: rgb(var(--v-theme-on-surface));"
+              >
+                <template v-if="minimalistMode">
                   <div class="d-flex align-center text-truncate mr-1">
                     <v-icon size="16" color="primary" class="mr-1 flex-shrink-0">mdi-cursor-default-click</v-icon>
                     <span class="text-caption font-weight-medium text-truncate" :title="measurePrompt || getSelectionPrompt()">
@@ -787,308 +732,261 @@ SPDX-License-Identifier: AGPL-3.0-or-later
                   </div>
                   <v-chip v-if="firstSelectionSnap" size="x-small" color="primary" variant="flat" class="font-weight-bold">1/2</v-chip>
                   <v-chip v-else-if="measureMode === 'radius' && radiusPointsCount > 0" size="x-small" color="primary" variant="flat" class="font-weight-bold">{{ radiusPointsCount }}/3</v-chip>
-                </div>
-
-                <!-- Minimalist result when measurement is active -->
-                <div
-                  v-else
-                  class="pa-2 rounded mb-2"
-                  style="background-color: rgba(var(--v-theme-primary), 0.08); border: 1px solid rgba(var(--v-theme-primary), 0.25);"
-                >
-                  <div class="d-flex justify-space-between align-center mb-1">
-                    <span class="text-caption font-weight-bold text-medium-emphasis text-uppercase text-truncate" style="font-size: 11px !important;">
-                      {{ currentMeasurement.title }}
-                    </span>
-                    <span v-if="currentMeasurement.secondaryValue" class="text-caption text-medium-emphasis font-monospace" style="font-size: 11px !important;">
-                      {{ currentMeasurement.secondaryValue }}
+                </template>
+                <template v-else>
+                  <div v-if="firstSelectionSnap" class="d-flex align-center mb-1">
+                    <v-chip size="x-small" color="primary" class="mr-2 font-weight-bold" variant="flat">
+                      Step 1 Locked
+                    </v-chip>
+                    <span class="text-caption font-weight-medium" style="color: rgb(var(--v-theme-on-surface));">
+                      {{ firstSelectionSnap.type === 'face' ? 'Planar face' : (firstSelectionSnap.type === 'vertex' ? 'Point / Vertex' : (firstSelectionSnap.type === 'edge' ? 'Line / Edge' : (firstSelectionSnap.type === 'cylinder' ? 'Cylinder / Circle' : 'Point'))) }}
                     </span>
                   </div>
-                  <div class="d-flex justify-space-between align-center">
-                    <div class="text-h6 font-weight-bold" style="color: rgb(var(--v-theme-primary)); line-height: 1.1;">
-                      {{ currentMeasurement.primaryValue }}
-                    </div>
+                  <div v-if="measureMode === 'radius' && radiusPointsCount > 0" class="d-flex align-center mb-1">
+                    <v-chip size="x-small" color="primary" class="mr-2 font-weight-bold" variant="flat">
+                      {{ radiusPointsCount }}/3 Points
+                    </v-chip>
+                  </div>
+                  <div class="d-flex align-center">
+                    <v-icon size="small" color="primary" class="mr-1">mdi-cursor-default-click</v-icon>
+                    <span class="text-caption font-weight-medium" style="color: rgb(var(--v-theme-on-surface));">
+                      {{ measurePrompt || getSelectionPrompt() }}
+                    </span>
+                  </div>
+                  <div class="text-caption text-medium-emphasis mt-2 pt-1 border-t d-flex align-center" style="font-size: 11px !important;">
+                    <v-icon size="x-small" class="mr-1">mdi-mouse</v-icon>
+                    <span>Left click: select | Right click: rotate view</span>
+                  </div>
+                </template>
+              </div>
+
+              <!-- Current measurement result -->
+              <div
+                v-else
+                :class="minimalistMode ? 'pa-2 rounded mb-2' : 'pa-3 rounded mb-3'"
+                :style="minimalistMode
+                  ? 'background-color: rgba(var(--v-theme-primary), 0.08); border: 1px solid rgba(var(--v-theme-primary), 0.25);'
+                  : 'background-color: rgba(var(--v-theme-surface-soft), 0.85); border: 1px solid rgba(var(--v-theme-primary), 0.35); color: rgb(var(--v-theme-on-surface));'"
+              >
+                <div class="d-flex justify-space-between align-center mb-1">
+                  <span class="text-caption font-weight-bold text-medium-emphasis text-uppercase text-truncate" :style="minimalistMode ? 'font-size: 11px !important;' : ''">
+                    {{ currentMeasurement.title }}
+                  </span>
+                  <span v-if="minimalistMode && currentMeasurement.secondaryValue" class="text-caption text-medium-emphasis font-monospace" style="font-size: 11px !important;">
+                    {{ currentMeasurement.secondaryValue }}
+                  </span>
+                  <v-chip v-else-if="!minimalistMode" size="x-small" color="primary" variant="flat">
+                    {{ currentMeasurement.unit }}
+                  </v-chip>
+                </div>
+
+                <div
+                  class="d-flex justify-space-between align-center"
+                  :class="{ 'my-1 pa-2 rounded': !minimalistMode }"
+                  :style="!minimalistMode ? 'background-color: rgba(var(--v-theme-primary), 0.08); border: 1px solid rgba(var(--v-theme-primary), 0.15);' : ''"
+                >
+                  <div :class="minimalistMode ? 'text-h6 font-weight-bold' : 'text-h5 font-weight-bold'" style="color: rgb(var(--v-theme-primary)); line-height: 1.15;">
+                    {{ currentMeasurement.primaryValue }}
+                  </div>
+                  <div class="d-flex align-center">
+                    <v-btn
+                      icon
+                      variant="tonal"
+                      :size="minimalistMode ? 'x-small' : 'small'"
+                      color="primary"
+                      :class="{ 'mr-1': minimalistMode }"
+                      @click="copyMeasurementValue(currentMeasurement.primaryValue, 'primary')"
+                    >
+                      <v-icon :size="minimalistMode ? 14 : 16">{{ copiedTarget === 'primary' ? 'mdi-check' : 'mdi-content-copy' }}</v-icon>
+                      <v-tooltip activator="parent" location="top">{{ copiedTarget === 'primary' ? 'Value copied!' : 'Copy primary value' }}</v-tooltip>
+                    </v-btn>
+                    <v-btn
+                      v-if="minimalistMode"
+                      icon
+                      variant="text"
+                      size="x-small"
+                      color="error"
+                      @click="clearAllMeasurements"
+                    >
+                      <v-icon size="14">mdi-trash-can-outline</v-icon>
+                      <v-tooltip activator="parent" location="top">Delete</v-tooltip>
+                    </v-btn>
+                  </div>
+                </div>
+
+                <template v-if="!minimalistMode">
+                  <div v-if="currentMeasurement.secondaryValue" class="text-caption text-medium-emphasis mb-2 px-1">
+                    {{ currentMeasurement.secondaryValue }}
+                  </div>
+
+                  <v-divider class="my-2"></v-divider>
+
+                  <div
+                    v-for="(detail, idx) in currentMeasurement.details"
+                    :key="detail.label"
+                    class="d-flex justify-space-between align-center text-caption py-1 px-1 measurement-detail-row"
+                    style="border-radius: 4px; transition: background-color 0.15s ease;"
+                  >
+                    <span class="text-medium-emphasis mr-2">{{ detail.label }}:</span>
                     <div class="d-flex align-center">
-                      <v-btn
-                        icon
-                        variant="tonal"
-                        size="x-small"
-                        color="primary"
-                        class="mr-1"
-                        @click="copyMeasurementValue(currentMeasurement.primaryValue, 'primary')"
-                      >
-                        <v-icon size="14">{{ copiedTarget === 'primary' ? 'mdi-check' : 'mdi-content-copy' }}</v-icon>
-                        <v-tooltip activator="parent" location="top">Copy value</v-tooltip>
-                      </v-btn>
+                      <span class="font-weight-medium font-monospace mr-1" style="color: rgb(var(--v-theme-on-surface));">{{ detail.value }}</span>
                       <v-btn
                         icon
                         variant="text"
                         size="x-small"
-                        color="error"
-                        @click="clearAllMeasurements"
+                        density="compact"
+                        :color="copiedTarget === 'detail-' + idx ? 'success' : undefined"
+                        @click="copyMeasurementValue(detail.value, 'detail-' + idx)"
                       >
-                        <v-icon size="14">mdi-trash-can-outline</v-icon>
-                        <v-tooltip activator="parent" location="top">Delete</v-tooltip>
+                        <v-icon size="13">{{ copiedTarget === 'detail-' + idx ? 'mdi-check' : 'mdi-content-copy' }}</v-icon>
+                        <v-tooltip activator="parent" location="top">
+                          {{ copiedTarget === 'detail-' + idx ? 'Copied!' : 'Copy ' + detail.label }}
+                        </v-tooltip>
                       </v-btn>
                     </div>
                   </div>
-                </div>
+                </template>
+              </div>
 
-                <div class="d-flex justify-space-between align-center">
+              <!-- Actions -->
+              <div v-if="minimalistMode" class="d-flex justify-space-between align-center">
+                <v-btn
+                  size="x-small"
+                  variant="flat"
+                  color="primary"
+                  prepend-icon="mdi-plus"
+                  class="text-none font-weight-medium px-2"
+                  @click="commitAndNewMeasurement"
+                >
+                  Pin / New
+                </v-btn>
+                <v-btn
+                  size="x-small"
+                  variant="text"
+                  color="primary"
+                  prepend-icon="mdi-tune"
+                  class="text-none font-weight-medium px-2"
+                  @click="toggleMinimalistMode"
+                >
+                  + Breakdown
+                </v-btn>
+              </div>
+
+              <template v-else>
+                <div class="d-flex align-center ga-2 mt-2">
                   <v-btn
-                    size="x-small"
+                    size="small"
                     variant="flat"
                     color="primary"
                     prepend-icon="mdi-plus"
-                    class="text-none font-weight-medium px-2"
+                    class="flex-grow-1 text-none font-weight-bold"
                     @click="commitAndNewMeasurement"
                   >
-                    Pin / New
+                    Pin & Measure New
                   </v-btn>
+                  <v-btn
+                    v-if="currentMeasurement"
+                    size="small"
+                    variant="tonal"
+                    color="primary"
+                    prepend-icon="mdi-content-copy"
+                    class="text-none font-weight-medium"
+                    @click="copyAllMeasurement"
+                  >
+                    {{ copiedTarget === 'all' ? 'Copied!' : 'Copy' }}
+                    <v-tooltip activator="parent" location="top">Copy full report</v-tooltip>
+                  </v-btn>
+                  <v-btn
+                    size="small"
+                    variant="outlined"
+                    color="error"
+                    prepend-icon="mdi-trash-can-outline"
+                    class="text-none font-weight-medium"
+                    @click="clearAllMeasurements"
+                  >
+                    Delete
+                    <v-tooltip activator="parent" location="top">Delete all dimensions on screen</v-tooltip>
+                  </v-btn>
+                </div>
+
+                <!-- Dimension persistence options -->
+                <div class="mt-3 pt-2" style="border-top: 1px solid rgba(var(--v-theme-on-surface), 0.08);">
+                  <div class="d-flex align-center justify-space-between">
+                    <span class="text-caption font-weight-medium">Keep dimensions when closing panel</span>
+                    <v-switch
+                      v-model="keepMeasurementsOnExit"
+                      density="compact"
+                      color="primary"
+                      hide-details
+                      @update:model-value="toggleKeepMeasurements"
+                    />
+                  </div>
+                </div>
+
+                <!-- List of pinned dimensions on screen -->
+                <div v-if="savedMeasurements && savedMeasurements.length > 0" class="mt-2">
+                  <div class="d-flex justify-space-between align-center mb-1">
+                    <span class="text-caption font-weight-bold text-medium-emphasis">
+                      SCREEN DIMENSIONS ({{ savedMeasurements.length }})
+                    </span>
+                    <v-btn
+                      variant="text"
+                      size="x-small"
+                      color="error"
+                      class="px-1 text-caption"
+                      @click="clearAllMeasurements"
+                    >
+                      Clear all
+                    </v-btn>
+                  </div>
+                  <v-list density="compact" class="pa-0 bg-transparent" style="max-height: 120px; overflow-y: auto;">
+                    <v-list-item
+                      v-for="(sm, idx) in savedMeasurements"
+                      :key="sm.id"
+                      class="px-2 py-1 mb-1 rounded"
+                      style="background: rgba(var(--v-theme-surface-soft), 0.7); border: 1px solid rgba(var(--v-theme-on-surface), 0.08);"
+                    >
+                      <template #prepend>
+                        <v-chip size="x-small" color="info" class="mr-2 font-weight-bold" variant="flat">
+                          #{{ idx + 1 }}
+                        </v-chip>
+                      </template>
+                      <v-list-item-title class="text-caption font-weight-bold">
+                        {{ sm.title }}
+                      </v-list-item-title>
+                      <v-list-item-subtitle class="text-caption font-monospace font-weight-bold text-primary">
+                        {{ sm.primaryValue }}
+                      </v-list-item-subtitle>
+                      <template #append>
+                        <v-btn
+                          icon
+                          size="x-small"
+                          variant="text"
+                          color="error"
+                          @click.stop="deleteMeasurement(sm.id)"
+                          title="Delete this dimension"
+                        >
+                          <v-icon size="14">mdi-close</v-icon>
+                        </v-btn>
+                      </template>
+                    </v-list-item>
+                  </v-list>
+                </div>
+
+                <div class="text-right mt-2">
                   <v-btn
                     size="x-small"
                     variant="text"
                     color="primary"
-                    prepend-icon="mdi-tune"
-                    class="text-none font-weight-medium px-2"
+                    density="compact"
+                    prepend-icon="mdi-unfold-less-horizontal"
                     @click="toggleMinimalistMode"
                   >
-                    + Breakdown
+                    Minimalist mode
                   </v-btn>
                 </div>
               </template>
-
-              <!-- FULL VIEW: breakdown, measurement list and persistence -->
-              <template v-else>
-                <!-- Measurement mode -->
-          <div class="text-caption font-weight-bold text-medium-emphasis mb-1">MEASUREMENT TYPE</div>
-          <v-btn-toggle
-            v-model="measureMode"
-            mandatory
-            density="compact"
-            color="primary"
-            class="w-100 mb-3"
-            @update:model-value="onMeasureModeChange"
-          >
-            <v-btn value="smart" class="flex-grow-1" size="small">Auto</v-btn>
-            <v-btn value="planes" class="flex-grow-1" size="small">Planes</v-btn>
-            <v-btn value="lines" class="flex-grow-1" size="small">Lines</v-btn>
-            <v-btn value="radius" class="flex-grow-1" size="small">Radius / Ø</v-btn>
-            <v-btn value="distance" class="flex-grow-1" size="small">3D</v-btn>
-          </v-btn-toggle>
-
-          <!-- Interaction prompt / Selection status -->
-          <div
-            v-if="!currentMeasurement"
-            class="pa-3 rounded mb-3"
-            style="background-color: rgba(var(--v-theme-surface-soft), 0.85); border: 1px solid rgba(var(--v-theme-on-surface), 0.1); color: rgb(var(--v-theme-on-surface));"
-          >
-            <div v-if="firstSelectionSnap" class="d-flex align-center mb-1">
-              <v-chip size="x-small" color="primary" class="mr-2 font-weight-bold" variant="flat">
-                Step 1 Locked
-              </v-chip>
-              <span class="text-caption font-weight-medium" style="color: rgb(var(--v-theme-on-surface));">
-                {{ firstSelectionSnap.type === 'face' ? 'Planar face' : (firstSelectionSnap.type === 'vertex' ? 'Point / Vertex' : (firstSelectionSnap.type === 'edge' ? 'Line / Edge' : (firstSelectionSnap.type === 'cylinder' ? 'Cylinder / Circle' : 'Point'))) }}
-              </span>
-            </div>
-            <div v-if="measureMode === 'radius' && radiusPointsCount > 0" class="d-flex align-center mb-1">
-              <v-chip size="x-small" color="primary" class="mr-2 font-weight-bold" variant="flat">
-                {{ radiusPointsCount }}/3 Points
-              </v-chip>
-            </div>
-            <div class="d-flex align-center">
-              <v-icon size="small" color="primary" class="mr-1">mdi-cursor-default-click</v-icon>
-              <span class="text-caption font-weight-medium" style="color: rgb(var(--v-theme-on-surface));">
-                {{ measurePrompt || getSelectionPrompt() }}
-              </span>
-            </div>
-            <div class="text-caption text-medium-emphasis mt-2 pt-1 border-t d-flex align-center" style="font-size: 11px !important;">
-              <v-icon size="x-small" class="mr-1">mdi-mouse</v-icon>
-              <span>Left click: select | Right click: rotate view</span>
-            </div>
-          </div>
-
-          <!-- Current measurement result with copy buttons -->
-          <div
-            v-else
-            class="pa-3 rounded mb-3"
-            style="background-color: rgba(var(--v-theme-surface-soft), 0.85); border: 1px solid rgba(var(--v-theme-primary), 0.35); color: rgb(var(--v-theme-on-surface));"
-          >
-            <div class="d-flex justify-space-between align-center mb-1">
-              <span class="text-caption font-weight-bold text-medium-emphasis text-uppercase">
-                {{ currentMeasurement.title }}
-              </span>
-              <v-chip size="x-small" color="primary" variant="flat">
-                {{ currentMeasurement.unit }}
-              </v-chip>
-            </div>
-
-            <!-- Primary value with copy button -->
-            <div class="d-flex justify-space-between align-center my-1 pa-2 rounded" style="background-color: rgba(var(--v-theme-primary), 0.08); border: 1px solid rgba(var(--v-theme-primary), 0.15);">
-              <div class="text-h5 font-weight-bold" style="color: rgb(var(--v-theme-primary)); line-height: 1.2;">
-                {{ currentMeasurement.primaryValue }}
-              </div>
-              <v-btn
-                icon
-                variant="tonal"
-                size="small"
-                color="primary"
-                @click="copyMeasurementValue(currentMeasurement.primaryValue, 'primary')"
-              >
-                <v-icon size="16">{{ copiedTarget === 'primary' ? 'mdi-check' : 'mdi-content-copy' }}</v-icon>
-                <v-tooltip activator="parent" location="top">
-                  {{ copiedTarget === 'primary' ? 'Value copied!' : 'Copy primary value' }}
-                </v-tooltip>
-              </v-btn>
-            </div>
-
-            <div v-if="currentMeasurement.secondaryValue" class="text-caption text-medium-emphasis mb-2 px-1">
-              {{ currentMeasurement.secondaryValue }}
-            </div>
-
-            <v-divider class="my-2"></v-divider>
-
-            <!-- Detailed breakdown (deltas, centers, etc) with per-row copy -->
-            <div
-              v-for="(detail, idx) in currentMeasurement.details"
-              :key="detail.label"
-              class="d-flex justify-space-between align-center text-caption py-1 px-1 measurement-detail-row"
-              style="border-radius: 4px; transition: background-color 0.15s ease;"
-            >
-              <span class="text-medium-emphasis mr-2">{{ detail.label }}:</span>
-              <div class="d-flex align-center">
-                <span class="font-weight-medium font-monospace mr-1" style="color: rgb(var(--v-theme-on-surface));">{{ detail.value }}</span>
-                <v-btn
-                  icon
-                  variant="text"
-                  size="x-small"
-                  density="compact"
-                  :color="copiedTarget === 'detail-' + idx ? 'success' : undefined"
-                  @click="copyMeasurementValue(detail.value, 'detail-' + idx)"
-                >
-                  <v-icon size="13">{{ copiedTarget === 'detail-' + idx ? 'mdi-check' : 'mdi-content-copy' }}</v-icon>
-                  <v-tooltip activator="parent" location="top">
-                    {{ copiedTarget === 'detail-' + idx ? 'Copied!' : 'Copy ' + detail.label }}
-                  </v-tooltip>
-                </v-btn>
-              </div>
-            </div>
-          </div>
-
-          <!-- Actions: New Measurement / Copy / Clear -->
-          <div class="d-flex align-center ga-2 mt-2">
-            <v-btn
-              size="small"
-              variant="flat"
-              color="primary"
-              prepend-icon="mdi-plus"
-              class="flex-grow-1 text-none font-weight-bold"
-              @click="commitAndNewMeasurement"
-            >
-              Pin & Measure New
-            </v-btn>
-            <v-btn
-              v-if="currentMeasurement"
-              size="small"
-              variant="tonal"
-              color="primary"
-              prepend-icon="mdi-content-copy"
-              class="text-none font-weight-medium"
-              @click="copyAllMeasurement"
-            >
-              {{ copiedTarget === 'all' ? 'Copied!' : 'Copy' }}
-              <v-tooltip activator="parent" location="top">Copy full report</v-tooltip>
-            </v-btn>
-            <v-btn
-              size="small"
-              variant="outlined"
-              color="error"
-              prepend-icon="mdi-trash-can-outline"
-              class="text-none font-weight-medium"
-              @click="clearAllMeasurements"
-            >
-              Delete
-              <v-tooltip activator="parent" location="top">Delete all dimensions on screen</v-tooltip>
-            </v-btn>
-          </div>
-
-          <!-- Dimension persistence options -->
-          <div class="mt-3 pt-2" style="border-top: 1px solid rgba(var(--v-theme-on-surface), 0.08);">
-            <div class="d-flex align-center justify-space-between">
-              <span class="text-caption font-weight-medium">Keep dimensions when closing panel</span>
-              <v-switch
-                v-model="keepMeasurementsOnExit"
-                density="compact"
-                color="primary"
-                hide-details
-                @update:model-value="toggleKeepMeasurements"
-              />
-            </div>
-          </div>
-
-          <!-- List of pinned dimensions on screen -->
-          <div v-if="savedMeasurements && savedMeasurements.length > 0" class="mt-2">
-            <div class="d-flex justify-space-between align-center mb-1">
-              <span class="text-caption font-weight-bold text-medium-emphasis">
-                SCREEN DIMENSIONS ({{ savedMeasurements.length }})
-              </span>
-              <v-btn
-                variant="text"
-                size="x-small"
-                color="error"
-                class="px-1 text-caption"
-                @click="clearAllMeasurements"
-              >
-                Clear all
-              </v-btn>
-            </div>
-            <v-list density="compact" class="pa-0 bg-transparent" style="max-height: 120px; overflow-y: auto;">
-              <v-list-item
-                v-for="(sm, idx) in savedMeasurements"
-                :key="sm.id"
-                class="px-2 py-1 mb-1 rounded"
-                style="background: rgba(var(--v-theme-surface-soft), 0.7); border: 1px solid rgba(var(--v-theme-on-surface), 0.08);"
-              >
-                <template #prepend>
-                  <v-chip size="x-small" color="info" class="mr-2 font-weight-bold" variant="flat">
-                    #{{ idx + 1 }}
-                  </v-chip>
-                </template>
-                <v-list-item-title class="text-caption font-weight-bold">
-                  {{ sm.title }}
-                </v-list-item-title>
-                <v-list-item-subtitle class="text-caption font-monospace font-weight-bold text-primary">
-                  {{ sm.primaryValue }}
-                </v-list-item-subtitle>
-                <template #append>
-                  <v-btn
-                    icon
-                    size="x-small"
-                    variant="text"
-                    color="error"
-                    @click.stop="deleteMeasurement(sm.id)"
-                    title="Delete this dimension"
-                  >
-                    <v-icon size="14">mdi-close</v-icon>
-                  </v-btn>
-                </template>
-              </v-list-item>
-            </v-list>
-          </div>
-
-          <div class="text-right mt-2">
-            <v-btn
-              size="x-small"
-              variant="text"
-              color="primary"
-              density="compact"
-              prepend-icon="mdi-unfold-less-horizontal"
-              @click="toggleMinimalistMode"
-            >
-              Minimalist mode
-            </v-btn>
-          </div>
-        </template>
-      </v-card-text>
+            </v-card-text>
       </div>
     </v-expand-transition>
   </v-card>
@@ -1533,7 +1431,6 @@ export default {
       window.__model_viewer_vm = this;
     }
     window.addEventListener('keydown', this.handleKeyDown);
-    window.addEventListener('keyup', this.handleKeyUp);
     window.addEventListener('blur', this.handleBlur);
     this.loadSavedPanelPositions();
     window.addEventListener('resize', this.clampPanelPositions);
@@ -1543,7 +1440,6 @@ export default {
       window.__model_viewer_vm = null;
     }
     window.removeEventListener('keydown', this.handleKeyDown);
-    window.removeEventListener('keyup', this.handleKeyUp);
     window.removeEventListener('blur', this.handleBlur);
     window.removeEventListener('resize', this.clampPanelPositions);
     if (this.viewer && typeof this.viewer.destroy === 'function') {
@@ -1553,14 +1449,6 @@ export default {
   created() {
   },
   methods: {
-    handleKeyUp(e) {
-      const shift = typeof e.getModifierState === 'function' ? e.getModifierState('Shift') : !!e.shiftKey;
-      const alt = typeof e.getModifierState === 'function' ? e.getModifierState('Alt') : !!e.altKey;
-      this.isNavModifierActive = (shift || alt);
-      if (!this.isNavModifierActive && this.viewer && typeof this.viewer.resetModifiers === 'function') {
-        this.viewer.resetModifiers();
-      }
-    },
     handleBlur() {
       this.isNavModifierActive = false;
       this.isViewerNavigating = false;
@@ -1569,9 +1457,6 @@ export default {
       }
     },
     handleKeyDown(e) {
-      if (e.key === 'Alt' || e.key === 'Shift') {
-        this.isNavModifierActive = true;
-      }
       if (e.key === 'Escape') {
         this.isNavModifierActive = false;
         if (this.viewer && typeof this.viewer.resetModifiers === 'function') {
@@ -1623,7 +1508,7 @@ export default {
         }
 
         // Do not intercept Space if a modal dialog is open
-        if (this.partPropertiesDialog || (typeof document !== 'undefined' && document.querySelector('.v-overlay--active .v-dialog'))) {
+        if (this.partPropertiesDialog || (typeof document !== 'undefined' && document.querySelector('.v-overlay--active.v-dialog, .v-overlay--active .v-dialog-transition'))) {
           return;
         }
 
@@ -1813,10 +1698,6 @@ export default {
       this.applySection();
     },
 
-    onShowPlaneChange() {
-      this.applySection();
-    },
-
     applySection() {
       if (!this.viewer) return;
       const isPanelOpen = !!this.sectionPanelOpen;
@@ -1985,10 +1866,6 @@ export default {
       }
     },
 
-    clearMeasurementVisuals() {
-      this.clearAllMeasurements();
-    },
-
     handleMeasurementUpdate(data) {
       this.currentMeasurement = data.measurement;
       this.measurementBadges = data.badges || [];
@@ -2028,32 +1905,9 @@ export default {
       }
 
       const onPointerMove = (e) => {
-        const dx = e.clientX - startMouseX;
-        const dy = e.clientY - startMouseY;
-        badge.offsetX = startOffsetX + dx;
-        badge.offsetY = startOffsetY + dy;
-
-        const el = document.getElementById('badge-' + badge.id);
-        if (el) {
-          el.style.left = (badge.screenX + badge.offsetX) + 'px';
-          el.style.top = (badge.screenY + badge.offsetY) + 'px';
-        }
-
-        const hasOffset = Math.abs(badge.offsetX) > 4 || Math.abs(badge.offsetY) > 4;
-        const svgLine = document.getElementById('badge-line-' + badge.id);
-        if (svgLine) {
-          svgLine.style.display = hasOffset ? 'block' : 'none';
-          svgLine.setAttribute('x1', badge.screenX);
-          svgLine.setAttribute('y1', badge.screenY);
-          svgLine.setAttribute('x2', badge.screenX + badge.offsetX);
-          svgLine.setAttribute('y2', badge.screenY + badge.offsetY);
-        }
-        const svgDot = document.getElementById('badge-dot-' + badge.id);
-        if (svgDot) {
-          svgDot.style.display = hasOffset ? 'block' : 'none';
-          svgDot.setAttribute('cx', badge.screenX);
-          svgDot.setAttribute('cy', badge.screenY);
-        }
+        badge.offsetX = startOffsetX + (e.clientX - startMouseX);
+        badge.offsetY = startOffsetY + (e.clientY - startMouseY);
+        this.viewer?.measurementTool?.update();
       };
 
       const onPointerUp = () => {
@@ -2072,15 +1926,7 @@ export default {
     resetBadgeOffset(badge) {
       badge.offsetX = 0;
       badge.offsetY = 0;
-      const el = document.getElementById('badge-' + badge.id);
-      if (el) {
-        el.style.left = badge.screenX + 'px';
-        el.style.top = badge.screenY + 'px';
-      }
-      const svgLine = document.getElementById('badge-line-' + badge.id);
-      if (svgLine) svgLine.style.display = 'none';
-      const svgDot = document.getElementById('badge-dot-' + badge.id);
-      if (svgDot) svgDot.style.display = 'none';
+      this.viewer?.measurementTool?.update();
     },
 
     handleBadgeWheel(event) {
@@ -2233,20 +2079,6 @@ export default {
       this.showSnackbar('Isolation cleared. Showing all parts.');
     },
 
-    hidePart(modelObject) {
-      if (!this.viewer || !modelObject) return;
-      this.viewer.hideObject(modelObject);
-      this.contextMenu.show = false;
-      this.showSnackbar(`Part hidden: ${modelObject.name || 'CAD'}`);
-    },
-
-    showPart(modelObject) {
-      if (!this.viewer || !modelObject) return;
-      this.viewer.showObject(modelObject);
-      this.contextMenu.show = false;
-      this.showSnackbar(`Part visible: ${modelObject.name || 'CAD'}`);
-    },
-
     togglePartVisibility(modelObject) {
       if (!this.viewer || !modelObject) return;
       this.viewer.toggleObjectVisibility(modelObject);
@@ -2289,7 +2121,6 @@ export default {
       } else if (modelObject) {
         const props = this.viewer.getObjectProperties(modelObject);
         if (props && props.centerX !== undefined) {
-          const THREE = window.THREE || (this.viewer && this.viewer.camera ? this.viewer.camera.position.constructor : null);
           const pt = { x: props.centerX, y: props.centerY, z: props.centerZ };
           this.viewer.setPivotPoint(pt, true);
         }

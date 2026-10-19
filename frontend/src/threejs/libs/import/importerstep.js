@@ -5,7 +5,7 @@
 import * as THREE from 'three';
 import occtimportjs from 'occt-import-js';
 import { OBJ_COLOR } from '@/threejs/libs/constants';
-import { healMeshHoles } from './utils.js';
+import { cullDegenerateFaces } from './utils.js';
 import { Model } from '@/threejs/libs/model/model';
 import {ModelObject3D, ModelObjectType} from '@/threejs/libs/model/object';
 
@@ -33,8 +33,8 @@ export class ImporterStep {
   }
 
   LoadFile(fileUrl, callback) {
-    this.file = fileUrl;
     this.Reset();
+    this.file = fileUrl;
     fetch(fileUrl).then(async response => {
       let buffer = await response.arrayBuffer ();
       let fileBuffer = new Uint8Array (buffer);
@@ -48,7 +48,7 @@ export class ImporterStep {
       let data = occt.ReadStepFile(fileContent, {
         linearDeflectionType: 'absolute_value',
         linearDeflection: 0.1,
-        angularDeflection: 0.08
+        angularDeflection: 0.35
       });
       if (!data || !data.meshes || data.meshes.length === 0) {
         data = occt.ReadStepFile(fileContent, null);
@@ -69,20 +69,29 @@ export class ImporterStep {
         let mainObject = new THREE.Object3D();
         let geometry = new THREE.BufferGeometry();
 
-        const posArray = resultMesh.attributes.position.array;
-        const idxArray = Uint32Array.from(resultMesh.index.array);
-        const normArray = resultMesh.attributes.normal ? resultMesh.attributes.normal.array : null;
+        let posArray = resultMesh.attributes.position.array;
+        let idxArray = resultMesh.index.array;
+        let normArray = resultMesh.attributes.normal ? resultMesh.attributes.normal.array : null;
 
-        const healed = healMeshHoles(posArray, idxArray, normArray);
+        if (!(posArray instanceof Float32Array)) posArray = Float32Array.from(posArray);
+        if (!(idxArray instanceof Uint32Array)) idxArray = Uint32Array.from(idxArray);
+        if (normArray && !(normArray instanceof Float32Array)) normArray = Float32Array.from(normArray);
 
-        geometry.setAttribute('position', new THREE.Float32BufferAttribute(healed.positions, 3));
-        if (healed.normals) {
-          geometry.setAttribute('normal', new THREE.Float32BufferAttribute(healed.normals, 3));
+        if (!resultMesh.isCulled) {
+          cullDegenerateFaces(resultMesh);
+          posArray = resultMesh.attributes.position.array;
+          idxArray = resultMesh.index.array;
         }
-        geometry.setIndex(new THREE.BufferAttribute(healed.indices, 1));
+
+        geometry.setAttribute('position', new THREE.Float32BufferAttribute(posArray, 3));
+        if (normArray) {
+          geometry.setAttribute('normal', new THREE.Float32BufferAttribute(normArray, 3));
+        }
+        geometry.setIndex(new THREE.BufferAttribute(idxArray, 1));
         let material = new THREE.MeshPhongMaterial({color: object3d.GetColor()})
         const mesh = new THREE.Mesh (geometry, material);
         mainObject.add(mesh);
+        object3d.AddMesh(mesh);
         object3d.SetObject3d(mainObject);
         object3d.SetType(ModelObjectType.Shape);
         this.model.AddObject(object3d);
@@ -104,10 +113,29 @@ export class ImporterStep {
           if (node.meshes) {
             for (let meshIndex of node.meshes) {
               const meshObj = meshObjects[meshIndex];
-              if (meshObj && meshObj.parent === null) {
+              if (!meshObj) continue;
+              if (meshObj.parent === null) {
                 group.add(meshObj.GetObject3d());
                 nodeObj.AddChildren(meshObj);
                 meshObj.SetParent(nodeObj);
+              } else {
+                const cloneObj = new ModelObject3D();
+                cloneObj.SetName(meshObj.GetName());
+                cloneObj.SetRealName(meshObj.GetRealName());
+                cloneObj.SetColor(meshObj.GetColor().clone());
+                cloneObj.SetType(ModelObjectType.Shape);
+                const clonedThree = meshObj.GetObject3d().clone(true);
+                clonedThree.traverse(ch => {
+                  if (ch.isMesh && ch.material) {
+                    ch.material = ch.material.clone();
+                    cloneObj.AddMesh(ch);
+                  }
+                });
+                cloneObj.SetObject3d(clonedThree);
+                this.model.AddObject(cloneObj);
+                group.add(clonedThree);
+                nodeObj.AddChildren(cloneObj);
+                cloneObj.SetParent(nodeObj);
               }
             }
           }

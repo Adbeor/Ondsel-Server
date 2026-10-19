@@ -9,7 +9,7 @@ import {ModelObject3D, ModelObjectType} from '../model/object.js';
 import { GetFileExtension } from '../utils/fileutils.js';
 import { ArrayBufferToUtf8String } from '../utils/bufferutils.js';
 import { Property, PropertyGroup, PropertyType } from '../model/property.js';
-import { readShapeAppearance, intToRgba, healMeshHoles } from './utils.js';
+import { readShapeAppearance, intToRgba, cullDegenerateFaces } from './utils.js';
 
 import * as fflate from 'fflate';
 import { OBJ_COLOR } from '@/threejs/libs/constants';
@@ -376,25 +376,6 @@ class FreeCadDocument
                     }
                 }
 
-                if (!hasShapePrp && object.type === 'PartDesign::Body' && object.tipName) {
-                  for (let otherObjElem of objectDataElements) {
-                    if (otherObjElem.getAttribute('name') === object.tipName) {
-                      for (let propElem of otherObjElem.getElementsByTagName('Property')) {
-                        if (propElem.getAttribute('name') === 'Shape') {
-                          let tipFileName = this.GetFirstChildValue(propElem, 'Part', 'file');
-                          if (tipFileName && this.HasFile(tipFileName)) {
-                            object.fileName = tipFileName;
-                            object.fileContent = this.files[tipFileName];
-                            hasShapePrp = true;
-                          }
-                          break;
-                        }
-                      }
-                      break;
-                    }
-                  }
-                }
-
                 if (!hasShapePrp && !(object.IsContainerObject() && object.childs.length > 0)) {
                   // Check for BREP file with new naming first, then fallback to old naming for backward compatibility
                   let fileName = `lens_${name}.brp`
@@ -708,7 +689,13 @@ export class ImporterFcstd
     ConvertObjects (document, onFinish)
     {
         let objects = document.GetObjectListToConvert ();
-        if (objects.length === 0) {
+        const imageObjects = [];
+        for (const [, object] of document.objectData) {
+          if (object.type === 'Image::ImagePlane') {
+            imageObjects.push(object);
+          }
+        }
+        if (objects.length === 0 && imageObjects.length === 0) {
           this.SetError ('No importable object found.');
           onFinish (this.model);
           return;
@@ -716,62 +703,69 @@ export class ImporterFcstd
 
         // Load and add PNG image as a plane in the scene
         const textureLoader = new THREE.TextureLoader();
-        for (const [objectName, object] of document.objectData) {
-          if (object.type !== 'Image::ImagePlane') {
-            continue;
-          }
-          // Convert the Uint8Array to a Blob and create an object URL
+        const imagePromises = imageObjects.map((object) => new Promise((resolve) => {
           const blob = new Blob([object.fileContent], { type: 'image/png' });
           const imageUrl = URL.createObjectURL(blob);
-          textureLoader.load(imageUrl, (texture) => {
-            const object3d = new ModelObject3D();
-            this.AssignDataToModelObject(object, object3d);
+          textureLoader.load(
+            imageUrl,
+            (texture) => {
+              URL.revokeObjectURL(imageUrl);
+              const object3d = new ModelObject3D();
+              this.AssignDataToModelObject(object, object3d);
+              object3d.SetType(ModelObjectType.Image);
 
-            object3d.SetType(ModelObjectType.Image);
-
-            if (object.properties !== null) {
-              const xSize = object.properties.GetPropertyByName('XSize')?.value || 0;
-              const ySize = object.properties.GetPropertyByName('YSize')?.value || 0;
-              const planeGeometry = new THREE.PlaneGeometry(xSize, ySize);
-              const planeMaterial = new THREE.MeshBasicMaterial({
-                map: texture,
-                transparent: true,
-                side: THREE.DoubleSide,
-                color: object.GetColor()
-              });
-              const planeMesh = new THREE.Mesh(planeGeometry, planeMaterial);
-              const placementPrp = object.properties.GetPropertyByName('Placement');
-              if (placementPrp) {
-                const axis = new THREE.Vector3(placementPrp.value[0], placementPrp.value[1], placementPrp.value[2]);
-                axis.normalize();
-                planeMesh.rotateOnAxis(axis, placementPrp.value[3])
-                planeMesh.position.set(...placementPrp.value[4]);
+              if (object.properties !== null) {
+                const xSize = object.properties.GetPropertyByName('XSize')?.value || 0;
+                const ySize = object.properties.GetPropertyByName('YSize')?.value || 0;
+                const planeGeometry = new THREE.PlaneGeometry(xSize, ySize);
+                const planeMaterial = new THREE.MeshBasicMaterial({
+                  map: texture,
+                  transparent: true,
+                  side: THREE.DoubleSide,
+                  color: object.GetColor()
+                });
+                const planeMesh = new THREE.Mesh(planeGeometry, planeMaterial);
+                const placementPrp = object.properties.GetPropertyByName('Placement');
+                if (placementPrp) {
+                  const axis = new THREE.Vector3(placementPrp.value[0], placementPrp.value[1], placementPrp.value[2]);
+                  axis.normalize();
+                  planeMesh.rotateOnAxis(axis, placementPrp.value[3]);
+                  planeMesh.position.set(...placementPrp.value[4]);
+                }
+                let mainObject = new THREE.Object3D();
+                mainObject.add(planeMesh);
+                object3d.SetObject3d(mainObject);
+                this.model.AddObject(object3d);
               }
-              let mainObject = new THREE.Object3D();
-              mainObject.add(planeMesh);
-              object3d.SetObject3d(mainObject);
-              this.model.AddObject(object3d);
+              resolve();
+            },
+            undefined,
+            () => {
+              URL.revokeObjectURL(imageUrl);
+              resolve();
             }
-          })
-        }
+          );
+        }));
 
         const freeCadToModelObject = new Map();
         const totalObjects = objects.length;
-        if (totalObjects === 0) {
-            finishConversion();
-            return;
-        }
         let convertedCount = 0;
 
-        const defaultParams = {
-            linearDeflectionType: 'absolute_value',
-            linearDeflection: 0.1,
-            angularDeflection: 0.08
+        const getParamsForObject = (obj) => {
+            const isLarge = obj.fileContent && obj.fileContent.byteLength > 2 * 1024 * 1024;
+            return {
+                linearDeflectionType: 'absolute_value',
+                linearDeflection: isLarge ? 0.2 : 0.1,
+                angularDeflection: isLarge ? 0.4 : 0.3
+            };
         };
-        const fallbackParams = {
-            linearDeflectionType: 'absolute_value',
-            linearDeflection: 0.05,
-            angularDeflection: 0.08
+        const getFallbackParamsForObject = (obj) => {
+            const isLarge = obj.fileContent && obj.fileContent.byteLength > 2 * 1024 * 1024;
+            return {
+                linearDeflectionType: 'absolute_value',
+                linearDeflection: isLarge ? 0.1 : 0.05,
+                angularDeflection: isLarge ? 0.35 : 0.2
+            };
         };
 
         const applyPlacementToObject = (object3d, placementPrp) => {
@@ -952,9 +946,15 @@ export class ImporterFcstd
                 }
               }
             }
-
-            onFinish(this.model);
+            Promise.all(imagePromises).then(() => {
+              onFinish(this.model);
+            });
         };
+
+        if (totalObjects === 0) {
+            finishConversion();
+            return;
+        }
 
         // Try parallel Web Worker pool for responsive UI and multi-core acceleration
         if (typeof Worker !== 'undefined') {
@@ -968,12 +968,14 @@ export class ImporterFcstd
                 if (nextIndex < totalObjects) {
                     const currentIndex = nextIndex++;
                     const obj = objects[currentIndex];
+                    const objParams = getParamsForObject(obj);
+                    const objFallback = getFallbackParamsForObject(obj);
                     worker.postMessage({
                         id: currentIndex,
                         format: 'brep',
                         buffer: obj.fileContent,
-                        params: defaultParams,
-                        fallbackParams: fallbackParams
+                        params: objParams,
+                        fallbackParams: objFallback
                     });
                 }
             };
@@ -989,13 +991,20 @@ export class ImporterFcstd
 
                 worker.onmessage = (ev) => {
                     if (finished) return;
-                    const { id, result } = ev.data;
+                    const { id, result, error } = ev.data;
+                    if (error) {
+                        console.warn('Worker reported error for object ID', id, error);
+                    }
                     if (id !== undefined && id < totalObjects) {
                         const obj = objects[id];
                         if (result && result.meshes) {
-                            const object3d = this.OnFileConverted(obj, result, null);
-                            if (object3d) {
-                                freeCadToModelObject.set(obj.name, object3d);
+                            try {
+                                const object3d = this.OnFileConverted(obj, result, null);
+                                if (object3d) {
+                                    freeCadToModelObject.set(obj.name, object3d);
+                                }
+                            } catch (e) {
+                                console.error('Error in OnFileConverted for', obj.name, e);
                             }
                         }
                     }
@@ -1038,7 +1047,9 @@ export class ImporterFcstd
         occtimportjs().then(async occt => {
             for (let i = 0; i < objects.length; i++) {
                 const obj = objects[i];
-                let result = occt.ReadBrepFile(obj.fileContent, defaultParams);
+                const objParams = getParamsForObject(obj);
+                const objFallback = getFallbackParamsForObject(obj);
+                let result = occt.ReadBrepFile(obj.fileContent, objParams);
                 if (!result || !result.meshes || result.meshes.length === 0) {
                     result = occt.ReadBrepFile(obj.fileContent, null);
                 } else {
@@ -1046,7 +1057,7 @@ export class ImporterFcstd
                         m.brep_faces && m.brep_faces.some(f => f.last < f.first)
                     );
                     if (hasMissingFaces) {
-                        const fallbackResult = occt.ReadBrepFile(obj.fileContent, fallbackParams);
+                        const fallbackResult = occt.ReadBrepFile(obj.fileContent, objFallback);
                         if (fallbackResult && fallbackResult.meshes && fallbackResult.meshes.length > 0) {
                             result = fallbackResult;
                         }
@@ -1128,19 +1139,26 @@ export class ImporterFcstd
         for (let resultMesh of resultContent.meshes) {
             let geometry = new THREE.BufferGeometry();
 
-            const posArray = resultMesh.attributes.position.array;
-            const idxArray = Uint32Array.from(resultMesh.index.array);
-            const normArray = resultMesh.attributes.normal ? resultMesh.attributes.normal.array : null;
-            const originalIndicesCount = idxArray.length;
+            let posArray = resultMesh.attributes.position.array;
+            let idxArray = resultMesh.index.array;
+            let normArray = resultMesh.attributes.normal ? resultMesh.attributes.normal.array : null;
 
-            // Automatically heal open boundary loops / holes to ensure 2-manifold watertight geometry for section cuts
-            const healed = healMeshHoles(posArray, idxArray, normArray);
+            if (!(posArray instanceof Float32Array)) posArray = Float32Array.from(posArray);
+            if (!(idxArray instanceof Uint32Array)) idxArray = Uint32Array.from(idxArray);
+            if (normArray && !(normArray instanceof Float32Array)) normArray = Float32Array.from(normArray);
 
-            geometry.setAttribute('position', new THREE.Float32BufferAttribute(healed.positions, 3));
-            if (healed.normals) {
-                geometry.setAttribute('normal', new THREE.Float32BufferAttribute(healed.normals, 3));
+            if (!resultMesh.isCulled) {
+                cullDegenerateFaces(resultMesh);
+                posArray = resultMesh.attributes.position.array;
+                idxArray = resultMesh.index.array;
+                normArray = resultMesh.attributes.normal ? resultMesh.attributes.normal.array : null;
             }
-            geometry.setIndex(new THREE.BufferAttribute(healed.indices, 1));
+
+            geometry.setAttribute('position', new THREE.Float32BufferAttribute(posArray, 3));
+            if (normArray) {
+                geometry.setAttribute('normal', new THREE.Float32BufferAttribute(normArray, 3));
+            }
+            geometry.setIndex(new THREE.BufferAttribute(idxArray, 1));
 
             const brepFaces = resultMesh.brep_faces;
             const hasPerFaceMaterials = object.materialList &&
@@ -1199,12 +1217,6 @@ export class ImporterFcstd
                     geometry.addGroup(start, count, localIdx);
                 }
 
-                // If healMeshHoles added new boundary-capping triangles, map them to default material group (index 0)
-                if (healed.indices.length > originalIndicesCount) {
-                    const extraStart = originalIndicesCount;
-                    const extraCount = healed.indices.length - originalIndicesCount;
-                    geometry.addGroup(extraStart, extraCount, 0);
-                }
 
                 if (meshMaterials.length === 1) {
                     geometry.clearGroups();

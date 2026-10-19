@@ -284,36 +284,7 @@ export default {
       return `Original file (${model.file.custFileName})`;
     },
     getSelectedMeshes() {
-      if (this.viewer && typeof this.viewer.getSelectedMeshes === 'function') {
-        return this.viewer.getSelectedMeshes();
-      }
-      const meshes = [];
-      const processed = new Set();
-      const collect = (obj) => {
-        if (!obj || processed.has(obj)) return;
-        processed.add(obj);
-        if (obj.meshes && obj.meshes.length > 0) {
-          for (const m of obj.meshes) {
-            if (m && m.isMesh) meshes.push(m);
-          }
-        }
-        if (obj.object3d) {
-          obj.object3d.traverse(node => {
-            if (node && node.isMesh && !meshes.includes(node)) {
-              meshes.push(node);
-            }
-          });
-        }
-        if (obj.children && obj.children.length > 0) {
-          for (const child of obj.children) {
-            collect(child);
-          }
-        }
-      };
-      for (const obj of this.selectedModelObjects) {
-        collect(obj);
-      }
-      return [...new Set(meshes)];
+      return this.viewer?.getSelectedMeshes ? this.viewer.getSelectedMeshes() : [];
     },
     async runExportCmd() {
       if (!this.format) {
@@ -363,34 +334,46 @@ export default {
         selectedObjects: selectedNames
       };
 
-      if (this.model) {
-        await this.model.patch({ data: data });
-      }
-
-      if (this.sharedModel) {
-        await this.sharedModel.patch({ 'data': { 'model': data } });
-
-        if (!this.accessToken) {
-          let callCounts = 0;
-          const intervalId = setInterval(
-            async () => {
-              const sharedModel = await SharedModel.get(this.sharedModel._id);
-              if (this.format === 'FCStd' && sharedModel.model.isExportFCStdGenerated) {
-                clearInterval(intervalId);
-              } else if (this.format === 'STEP' && sharedModel.model.isExportSTEPGenerated) {
-                clearInterval(intervalId);
-              } else if (this.format === 'STL' && sharedModel.model.isExportSTLGenerated) {
-                clearInterval(intervalId);
-              } else if (this.format === 'OBJ' && sharedModel.model.isExportOBJGenerated) {
-                clearInterval(intervalId);
-              }
-              callCounts += 1;
-              if (callCounts >= 2) {
-                clearInterval(intervalId);
-              }
-            }, 3000
-          );
+      try {
+        if (this.model) {
+          await this.model.patch({ data: data });
         }
+
+        if (this.sharedModel) {
+          await this.sharedModel.patch({ 'data': { 'model': data } });
+
+          if (!this.accessToken) {
+            let callCounts = 0;
+            const intervalId = setInterval(
+              async () => {
+                try {
+                  const sharedModel = await SharedModel.get(this.sharedModel._id);
+                  const m = sharedModel.model;
+                  const ready =
+                    (this.format === 'FCStd' && m.isExportFCStdGenerated) ||
+                    (this.format === 'STEP' && m.isExportSTEPGenerated) ||
+                    (this.format === 'STL' && m.isExportSTLGenerated) ||
+                    (this.format === 'OBJ' && m.isExportOBJGenerated);
+                  if (ready) {
+                    clearInterval(intervalId);
+                    await this.downloadFile(m);
+                    return;
+                  }
+                } catch (e) {
+                  console.warn('[ExportModelDialog] Poll error:', e);
+                }
+                callCounts += 1;
+                if (callCounts >= 20) {
+                  clearInterval(intervalId);
+                  this.isExportInProgress = false;
+                }
+              }, 3000
+            );
+          }
+        }
+      } catch (err) {
+        console.error('[ExportModelDialog] Export request failed:', err);
+        this.isExportInProgress = false;
       }
     },
     async downloadFile(model) {
@@ -406,32 +389,32 @@ export default {
         fileName = `${custFileName.replace(/\.[^/.]+$/, '')}${prefix}-export.${this.format.toLowerCase()}`;
       }
 
-      await axios(
-        {
+      try {
+        const res = await axios({
           method: 'GET',
           url: fileEndpoint,
           params: this.sharedModel ? { modelId: model._id.toString() } : {},
           headers: {
             Authorization: `Bearer ${this.accessToken}`
           }
-        }
-      ).then(async (res) => {
-        await axios(
-          {
-            url: res.data.url,
-            method: 'GET',
-            responseType: 'blob',
-          }).then((res) => {
-          const file = window.URL.createObjectURL(new Blob([res.data]));
-          const docUrl = document.createElement('a');
-          docUrl.href = file;
-          docUrl.setAttribute('download', fileName);
-          document.body.appendChild(docUrl);
-          docUrl.click();
-          this.isExportInProgress = false;
-          this.dialog = false;
         });
-      });
+        const blobRes = await axios({
+          url: res.data.url,
+          method: 'GET',
+          responseType: 'blob',
+        });
+        const file = window.URL.createObjectURL(new Blob([blobRes.data]));
+        const docUrl = document.createElement('a');
+        docUrl.href = file;
+        docUrl.setAttribute('download', fileName);
+        document.body.appendChild(docUrl);
+        docUrl.click();
+        docUrl.remove();
+        window.URL.revokeObjectURL(file);
+      } finally {
+        this.isExportInProgress = false;
+        this.dialog = false;
+      }
     },
   },
 }

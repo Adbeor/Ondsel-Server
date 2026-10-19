@@ -746,19 +746,21 @@ export function createThickRingMesh(centerPt, U, V, radius, halfWidth = null, co
   const rOuter = radius + halfWidth;
 
   let vOffset = 0;
+  const pIn = new THREE.Vector3();
+  const pOut = new THREE.Vector3();
   for (let i = 0; i <= segments; i++) {
     const theta = startAngle + (i / segments) * angleSpan;
     const cos = Math.cos(theta);
     const sin = Math.sin(theta);
 
-    const pIn = centerPt.clone()
+    pIn.copy(centerPt)
       .addScaledVector(U, rInner * cos)
       .addScaledVector(V, rInner * sin);
     positions[vOffset++] = pIn.x;
     positions[vOffset++] = pIn.y;
     positions[vOffset++] = pIn.z;
 
-    const pOut = centerPt.clone()
+    pOut.copy(centerPt)
       .addScaledVector(U, rOuter * cos)
       .addScaledVector(V, rOuter * sin);
     positions[vOffset++] = pOut.x;
@@ -1016,7 +1018,7 @@ export function detectCADVertex(mesh, seedTriangleIndex, hitPoint, snapDist = 15
   // 1. If topology is available, check candidate vertices of the seed triangle and its 1-ring neighbors
   if (topology && topology.triangles && topology.triangles[seedTriangleIndex]) {
     const tri = topology.triangles[seedTriangleIndex];
-    const candVerts = new Set([tri.a, tri.b, tri.c]);
+    const candVerts = new Set(tri.vKeys);
 
     // Include 1-ring neighbor triangles to catch corners when clicking slightly off the corner triangle
     if (topology.edgeToTriangles) {
@@ -1024,10 +1026,10 @@ export function detectCADVertex(mesh, seedTriangleIndex, hitPoint, snapDist = 15
         const nbrs = topology.edgeToTriangles.get(ek);
         if (nbrs) {
           for (const ni of nbrs) {
-            if (topology.triangles[ni]) {
-              candVerts.add(topology.triangles[ni].a);
-              candVerts.add(topology.triangles[ni].b);
-              candVerts.add(topology.triangles[ni].c);
+            if (topology.triangles[ni] && topology.triangles[ni].vKeys) {
+              for (const vk of topology.triangles[ni].vKeys) {
+                candVerts.add(vk);
+              }
             }
           }
         }
@@ -1208,67 +1210,42 @@ export function detectCADStraightEdge(mesh, seedTriangleIndex, hitPoint, cameraR
   const edgeKeys = [bestEk];
   const visitedVertices = new Set([startKa, startKb]);
 
-  // Walk forward from startKb
-  let curKey = startKb;
-  let prevKey = startKa;
-  while (true) {
-    const nbrs = creaseAdjacency.get(curKey) || [];
-    let nextKey = null;
-    let nextEdgeKey = null;
-    let bestDot = 0.998; // ~3.6° collinear tolerance
-
-    for (const item of nbrs) {
-      if (item.nbrKey === prevKey || visitedVertices.has(item.nbrKey)) continue;
-      const pNext = vKeyToPos.get(item.nbrKey);
-      if (!pNext) continue;
+  const walkCollinear = (initialCur, initialPrev, sign) => {
+    let curKey = initialCur;
+    let prevKey = initialPrev;
+    const stepDir = new THREE.Vector3();
+    while (true) {
+      const nbrs = creaseAdjacency.get(curKey) || [];
+      let nextKey = null;
+      let nextEdgeKey = null;
+      let bestDot = 0.998; // ~3.6° collinear tolerance
       const pCur = vKeyToPos.get(curKey);
-      const stepDir = new THREE.Vector3().subVectors(pNext, pCur).normalize();
-      const dot = dirLocal.dot(stepDir);
-      if (dot > bestDot) {
-        bestDot = dot;
-        nextKey = item.nbrKey;
-        nextEdgeKey = item.edgeKey;
+
+      for (const item of nbrs) {
+        if (item.nbrKey === prevKey || visitedVertices.has(item.nbrKey)) continue;
+        const pNext = vKeyToPos.get(item.nbrKey);
+        if (!pNext || !pCur) continue;
+        stepDir.subVectors(pNext, pCur).multiplyScalar(sign).normalize();
+        const dot = dirLocal.dot(stepDir);
+        if (dot > bestDot) {
+          bestDot = dot;
+          nextKey = item.nbrKey;
+          nextEdgeKey = item.edgeKey;
+        }
       }
+
+      if (!nextKey) break;
+      visitedVertices.add(nextKey);
+      if (sign > 0) edgeKeys.push(nextEdgeKey);
+      else edgeKeys.unshift(nextEdgeKey);
+      prevKey = curKey;
+      curKey = nextKey;
     }
+    return curKey;
+  };
 
-    if (!nextKey) break;
-    visitedVertices.add(nextKey);
-    edgeKeys.push(nextEdgeKey);
-    prevKey = curKey;
-    curKey = nextKey;
-  }
-  const endVertexKey = curKey;
-
-  // Walk backward from startKa
-  curKey = startKa;
-  prevKey = startKb;
-  while (true) {
-    const nbrs = creaseAdjacency.get(curKey) || [];
-    let nextKey = null;
-    let nextEdgeKey = null;
-    let bestDot = 0.998;
-
-    for (const item of nbrs) {
-      if (item.nbrKey === prevKey || visitedVertices.has(item.nbrKey)) continue;
-      const pNext = vKeyToPos.get(item.nbrKey);
-      if (!pNext) continue;
-      const pCur = vKeyToPos.get(curKey);
-      const stepDir = new THREE.Vector3().subVectors(pCur, pNext).normalize();
-      const dot = dirLocal.dot(stepDir);
-      if (dot > bestDot) {
-        bestDot = dot;
-        nextKey = item.nbrKey;
-        nextEdgeKey = item.edgeKey;
-      }
-    }
-
-    if (!nextKey) break;
-    visitedVertices.add(nextKey);
-    edgeKeys.unshift(nextEdgeKey);
-    prevKey = curKey;
-    curKey = nextKey;
-  }
-  const startVertexKey = curKey;
+  const endVertexKey = walkCollinear(startKb, startKa, 1);
+  const startVertexKey = walkCollinear(startKa, startKb, -1);
 
   // 7. Check if this edge is an arc of a curved cylinder rim (reject if curved)
   if (edgeKeys.length === 1) {
@@ -1382,6 +1359,45 @@ export function detectCADCylinderOrCircle(mesh, seedTriangleIndex, hitPoint, cam
       return midA.distanceToSquared(hitPoint) - midB.distanceToSquared(hitPoint);
     });
   }
+
+  const analyzeCircleArc2D = (pts, circleFit) => {
+    const quant2D = Math.max(1e-4, circleFit.r * 1e-3);
+    const unique2DMap = new Map();
+    for (const pt of pts) {
+      const k = `${Math.round(pt.u / quant2D)}_${Math.round(pt.v / quant2D)}`;
+      if (!unique2DMap.has(k)) unique2DMap.set(k, { u: pt.u, v: pt.v });
+    }
+    const uniqueCrossPts = Array.from(unique2DMap.values());
+    if (uniqueCrossPts.length < 4) return null;
+
+    const polarAngles = uniqueCrossPts.map(p => Math.atan2(p.v - circleFit.vc, p.u - circleFit.uc)).sort((a, b) => a - b);
+    const mAngles = polarAngles.length;
+    const gaps = [];
+    for (let i = 0; i < mAngles - 1; i++) {
+      gaps.push({ gap: polarAngles[i + 1] - polarAngles[i], index: i });
+    }
+    gaps.push({ gap: polarAngles[0] + 2 * Math.PI - polarAngles[mAngles - 1], index: mAngles - 1 });
+    gaps.sort((a, b) => b.gap - a.gap);
+
+    const largestGapDeg = gaps[0].gap * (180 / Math.PI);
+    const maxOtherGapDeg = (gaps.length > 1 ? gaps[1].gap : 0) * (180 / Math.PI);
+
+    let arcSpanDeg = 360.0;
+    let isArc = false;
+    let startAngle = 0;
+    let endAngle = Math.PI * 2;
+
+    if (largestGapDeg > 52.0) {
+      isArc = true;
+      arcSpanDeg = 360.0 - largestGapDeg;
+      if (arcSpanDeg < 25.0 || maxOtherGapDeg > 45.0) return null;
+      const k = gaps[0].index;
+      startAngle = polarAngles[(k + 1) % mAngles];
+      endAngle = polarAngles[k];
+      if (endAngle < startAngle) endAngle += 2 * Math.PI;
+    }
+    return { isArc, arcSpanDeg, startAngle, endAngle };
+  };
 
   for (const startEk of candidateCreaseEdges) {
     const [startKa, startKb] = startEk.split('#');
@@ -1505,42 +1521,9 @@ export function detectCADCylinderOrCircle(mesh, seedTriangleIndex, hitPoint, cam
     const fit = fitCircle2D(pts2D);
     if (!fit || fit.r < 0.5 || fit.relError > 0.035 || fit.maxResidual > Math.max(0.4, fit.r * 0.02)) continue;
 
-    const quant2D = Math.max(1e-4, fit.r * 1e-3);
-    const unique2DMap = new Map();
-    for (const pt of pts2D) {
-      const k = `${Math.round(pt.u / quant2D)}_${Math.round(pt.v / quant2D)}`;
-      if (!unique2DMap.has(k)) unique2DMap.set(k, { u: pt.u, v: pt.v });
-    }
-    const uniqueCrossPts = Array.from(unique2DMap.values());
-    if (uniqueCrossPts.length < 4) continue;
-
-    const polarAngles = uniqueCrossPts.map(p => Math.atan2(p.v - fit.vc, p.u - fit.uc)).sort((a, b) => a - b);
-    const mAngles = polarAngles.length;
-    const gaps = [];
-    for (let i = 0; i < mAngles - 1; i++) {
-      gaps.push({ gap: polarAngles[i + 1] - polarAngles[i], index: i });
-    }
-    gaps.push({ gap: polarAngles[0] + 2 * Math.PI - polarAngles[mAngles - 1], index: mAngles - 1 });
-    gaps.sort((a, b) => b.gap - a.gap);
-
-    const largestGap = gaps[0].gap;
-    const maxOtherGapDeg = (gaps.length > 1 ? gaps[1].gap : 0) * (180 / Math.PI);
-    const largestGapDeg = largestGap * (180 / Math.PI);
-
-    let arcSpanDeg = 360.0;
-    let isArc = false;
-    let startAngle = 0;
-    let endAngle = Math.PI * 2;
-
-    if (largestGapDeg > 52.0) {
-      isArc = true;
-      arcSpanDeg = 360.0 - largestGapDeg;
-      if (arcSpanDeg < 25.0 || maxOtherGapDeg > 45.0) continue;
-      const k = gaps[0].index;
-      startAngle = polarAngles[(k + 1) % mAngles];
-      endAngle = polarAngles[k];
-      if (endAngle < startAngle) endAngle += 2 * Math.PI;
-    }
+    const arcInfo = analyzeCircleArc2D(pts2D, fit);
+    if (!arcInfo) continue;
+    const { isArc, arcSpanDeg, startAngle, endAngle } = arcInfo;
 
     const rimCenterWorld = mean.clone().addScaledVector(U, fit.uc).addScaledVector(V, fit.vc);
     const radius = fit.r;
@@ -1801,42 +1784,9 @@ export function detectCADCylinderOrCircle(mesh, seedTriangleIndex, hitPoint, cam
 
         const finalFit = fitCircle2D(allPts2D);
         if (finalFit && finalFit.r >= 0.5 && finalFit.relError <= 0.035 && finalFit.maxResidual <= Math.max(0.4, finalFit.r * 0.02)) {
-          const quant2D = Math.max(1e-4, finalFit.r * 1e-3);
-          const unique2DMap = new Map();
-          for (const pt of allPts2D) {
-            const k = `${Math.round(pt.u / quant2D)}_${Math.round(pt.v / quant2D)}`;
-            if (!unique2DMap.has(k)) unique2DMap.set(k, { u: pt.u, v: pt.v });
-          }
-          const uniqueCrossPts = Array.from(unique2DMap.values());
-          if (uniqueCrossPts.length >= 4) {
-            const polarAngles = uniqueCrossPts.map(p => Math.atan2(p.v - finalFit.vc, p.u - finalFit.uc)).sort((a, b) => a - b);
-            const mAngles = polarAngles.length;
-            const gaps = [];
-            for (let i = 0; i < mAngles - 1; i++) {
-              gaps.push({ gap: polarAngles[i + 1] - polarAngles[i], index: i });
-            }
-            gaps.push({ gap: polarAngles[0] + 2 * Math.PI - polarAngles[mAngles - 1], index: mAngles - 1 });
-            gaps.sort((a, b) => b.gap - a.gap);
-
-            const largestGap = gaps[0].gap;
-            const maxOtherGapDeg = (gaps.length > 1 ? gaps[1].gap : 0) * (180 / Math.PI);
-            const largestGapDeg = largestGap * (180 / Math.PI);
-
-            let arcSpanDeg = 360.0;
-            let isArc = false;
-            let startAngle = 0;
-            let endAngle = Math.PI * 2;
-
-            if (largestGapDeg > 52.0) {
-              isArc = true;
-              arcSpanDeg = 360.0 - largestGapDeg;
-              if (arcSpanDeg < 25.0 || maxOtherGapDeg > 45.0) return null;
-              const k = gaps[0].index;
-              startAngle = polarAngles[(k + 1) % mAngles];
-              endAngle = polarAngles[k];
-              if (endAngle < startAngle) endAngle += 2 * Math.PI;
-            }
-
+          const arcInfo = analyzeCircleArc2D(allPts2D, finalFit);
+          if (arcInfo) {
+            const { isArc, arcSpanDeg, startAngle, endAngle } = arcInfo;
             const radius = finalFit.r;
             const diameter = radius * 2;
             const depth = Math.max(0.01, hMax - hMin);
@@ -1933,9 +1883,6 @@ export class MeasurementTool {
     this.lastClickTime = 0;
     this.raycaster = new THREE.Raycaster();
     this._tempOrigin = new THREE.Vector3();
-
-    // Backup of controls mouse buttons to restore on deactivate
-    this._savedMouseButtons = null;
 
     // 3D Visual Root Group
     this.rootGroup = new THREE.Group();
@@ -2215,6 +2162,43 @@ export class MeasurementTool {
     this.refreshVisuals();
   }
 
+  dispatchPairMeasurement(sel1, sel2) {
+    if (!sel1 || !sel2) return;
+    if (sel1.cylData && sel2.cylData) {
+      this.computeCylindersMeasurement(sel1.cylData, sel2.cylData);
+    } else if (sel1.cylData && sel2.edgeData) {
+      this.computeLineAndCylinderMeasurement(sel2.edgeData, sel1.cylData);
+    } else if (sel1.edgeData && sel2.cylData) {
+      this.computeLineAndCylinderMeasurement(sel1.edgeData, sel2.cylData);
+    } else if (sel1.cylData && sel2.faceData) {
+      this.computePlaneAndCylinderMeasurement(sel2.faceData, sel1.cylData);
+    } else if (sel1.faceData && sel2.cylData) {
+      this.computePlaneAndCylinderMeasurement(sel1.faceData, sel2.cylData);
+    } else if (sel1.cylData && (sel2.type === 'vertex' || sel2.point)) {
+      this.computePointAndCylinderMeasurement(sel2.point, sel1.cylData);
+    } else if ((sel1.type === 'vertex' || sel1.point) && sel2.cylData) {
+      this.computePointAndCylinderMeasurement(sel1.point, sel2.cylData);
+    } else if (sel1.edgeData && sel2.edgeData) {
+      this.computeLinesMeasurement(sel1.edgeData, sel2.edgeData);
+    } else if (sel1.edgeData && sel2.faceData) {
+      this.computeLineAndPlaneMeasurement(sel1.edgeData, sel2.faceData);
+    } else if (sel1.faceData && sel2.edgeData) {
+      this.computeLineAndPlaneMeasurement(sel2.edgeData, sel1.faceData);
+    } else if (sel1.edgeData && (sel2.type === 'vertex' || sel2.point)) {
+      this.computeLineAndPointMeasurement(sel1.edgeData, sel2.point);
+    } else if ((sel1.type === 'vertex' || sel1.point) && sel2.edgeData) {
+      this.computeLineAndPointMeasurement(sel2.edgeData, sel1.point);
+    } else if (sel1.faceData && sel2.faceData) {
+      this.computePlanesMeasurement(sel1, sel2);
+    } else if (sel1.faceData && (sel2.type === 'vertex' || sel2.point)) {
+      this.computePointAndPlaneMeasurement(sel2.point, sel1.faceData);
+    } else if ((sel1.type === 'vertex' || sel1.point) && sel2.faceData) {
+      this.computePointAndPlaneMeasurement(sel1.point, sel2.faceData);
+    } else {
+      this.computeDistanceMeasurement(sel1, sel2);
+    }
+  }
+
   refreshVisuals() {
     if (!this.firstSelection) return;
     const snap1 = this.firstSelection;
@@ -2236,49 +2220,14 @@ export class MeasurementTool {
     if (snap2) {
       if (snap2.cylData) {
         this.selectionGroup.add(this.renderCylinderHighlight(snap2.cylData, COLOR_ITEM2, false, '2'));
-        if (snap1.cylData) {
-          this.computeCylindersMeasurement(snap1.cylData, snap2.cylData);
-        } else if (snap1.edgeData) {
-          this.computeLineAndCylinderMeasurement(snap1.edgeData, snap2.cylData);
-        } else if (snap1.faceData) {
-          this.computePlaneAndCylinderMeasurement(snap1.faceData, snap2.cylData);
-        } else if (snap1.point) {
-          this.computePointAndCylinderMeasurement(snap1.point, snap2.cylData);
-        }
       } else if (snap2.edgeData) {
         this.selectionGroup.add(this.renderCADEdgeHighlight(snap2.edgeData, COLOR_ITEM2, false, '2'));
-        if (snap1.edgeData) {
-          this.computeLinesMeasurement(snap1.edgeData, snap2.edgeData);
-        } else if (snap1.faceData) {
-          this.computeLineAndPlaneMeasurement(snap2.edgeData, snap1.faceData);
-        } else if (snap1.cylData) {
-          this.computeLineAndCylinderMeasurement(snap2.edgeData, snap1.cylData);
-        } else if (snap1.point) {
-          this.computeLineAndPointMeasurement(snap2.edgeData, snap1.point);
-        }
       } else if (snap2.faceData) {
         this.selectionGroup.add(this.renderCADFaceHighlight(snap2.faceData, COLOR_ITEM2, false, '2'));
-        if (snap1.faceData) {
-          this.computePlanesMeasurement(snap1, snap2);
-        } else if (snap1.edgeData) {
-          this.computeLineAndPlaneMeasurement(snap1.edgeData, snap2.faceData);
-        } else if (snap1.cylData) {
-          this.computePlaneAndCylinderMeasurement(snap2.faceData, snap1.cylData);
-        } else if (snap1.point) {
-          this.computePointAndPlaneMeasurement(snap1.point, snap2.faceData);
-        }
       } else if (snap2.point) {
         this.renderPointMarker(snap2.point, COLOR_ITEM2, '2');
-        if (snap1.edgeData) {
-          this.computeLineAndPointMeasurement(snap1.edgeData, snap2.point);
-        } else if (snap1.faceData) {
-          this.computePointAndPlaneMeasurement(snap2.point, snap1.faceData);
-        } else if (snap1.cylData) {
-          this.computePointAndCylinderMeasurement(snap2.point, snap1.cylData);
-        } else {
-          this.computeDistanceMeasurement(snap1, snap2);
-        }
       }
+      this.dispatchPairMeasurement(snap1, snap2);
     }
   }
 
@@ -3373,43 +3322,7 @@ export class MeasurementTool {
       this.selectionGroup.add(this.renderCADFaceHighlight(selectedItem.faceData, COLOR_ITEM2, false, '2'));
     }
 
-    const sel1 = this.firstSelection;
-    const sel2 = this.secondSelection;
-
-    // Dispatch all combinations
-    if (sel1.cylData && sel2.cylData) {
-      this.computeCylindersMeasurement(sel1.cylData, sel2.cylData);
-    } else if (sel1.cylData && sel2.edgeData) {
-      this.computeLineAndCylinderMeasurement(sel2.edgeData, sel1.cylData);
-    } else if (sel1.edgeData && sel2.cylData) {
-      this.computeLineAndCylinderMeasurement(sel1.edgeData, sel2.cylData);
-    } else if (sel1.cylData && sel2.faceData) {
-      this.computePlaneAndCylinderMeasurement(sel2.faceData, sel1.cylData);
-    } else if (sel1.faceData && sel2.cylData) {
-      this.computePlaneAndCylinderMeasurement(sel1.faceData, sel2.cylData);
-    } else if (sel1.cylData && (sel2.type === 'vertex' || sel2.point)) {
-      this.computePointAndCylinderMeasurement(sel2.point, sel1.cylData);
-    } else if ((sel1.type === 'vertex' || sel1.point) && sel2.cylData) {
-      this.computePointAndCylinderMeasurement(sel1.point, sel2.cylData);
-    } else if (sel1.edgeData && sel2.edgeData) {
-      this.computeLinesMeasurement(sel1.edgeData, sel2.edgeData);
-    } else if (sel1.edgeData && sel2.faceData) {
-      this.computeLineAndPlaneMeasurement(sel1.edgeData, sel2.faceData);
-    } else if (sel1.faceData && sel2.edgeData) {
-      this.computeLineAndPlaneMeasurement(sel2.edgeData, sel1.faceData);
-    } else if (sel1.edgeData && (sel2.type === 'vertex' || sel2.point)) {
-      this.computeLineAndPointMeasurement(sel1.edgeData, sel2.point);
-    } else if ((sel1.type === 'vertex' || sel1.point) && sel2.edgeData) {
-      this.computeLineAndPointMeasurement(sel2.edgeData, sel1.point);
-    } else if (sel1.faceData && sel2.faceData) {
-      this.computePlanesMeasurement(sel1, sel2);
-    } else if (sel1.faceData && (sel2.type === 'vertex' || sel2.point)) {
-      this.computePointAndPlaneMeasurement(sel2.point, sel1.faceData);
-    } else if ((sel1.type === 'vertex' || sel1.point) && sel2.faceData) {
-      this.computePointAndPlaneMeasurement(sel1.point, sel2.faceData);
-    } else {
-      this.computeDistanceMeasurement(sel1, sel2);
-    }
+    this.dispatchPairMeasurement(this.firstSelection, this.secondSelection);
   }
 
   /**
@@ -3550,7 +3463,7 @@ export class MeasurementTool {
    */
   computeSingleCylinderMeasurement(cylData) {
     const plane = (this.viewer && this.viewer.sectionActive) ? this.viewer.sectionPlane : null;
-    const centerPoint = this.findVisibleCylinderAnchor(cylData, plane) || cylData.topCenter || cylData.rimCenter || cylData.center || cylData.hitPoint;
+    const centerPoint = findVisibleCylinderAnchor(cylData, plane) || cylData.topCenter || cylData.rimCenter || cylData.center || cylData.hitPoint;
     const isArc = !!cylData.isArc;
     const spanText = (isArc && cylData.spanDeg) ? ` | Arc: ${cylData.spanDeg.toFixed(1)}°` : '';
     const arcBadgeText = `Ø ${cylData.diameter.toFixed(2)} mm (R: ${cylData.radius.toFixed(2)} mm)`;
@@ -4286,39 +4199,9 @@ export class MeasurementTool {
         this.updateAdaptiveMesh(dimRod);
         group.add(dimRod);
 
-        const markerGeom = new THREE.SphereGeometry(1.0, 16, 16);
-        const markerMat = new THREE.MeshBasicMaterial({ color: this.getDimensionColor(), depthTest: !this.xray });
-        const mA = new THREE.Mesh(markerGeom, markerMat);
-        mA.position.copy(ptA);
-        mA.userData.isDimensionLine = true;
-        mA.userData.adaptive = {
-          type: 'sphere',
-          worldPoint: ptA.clone(),
-          featureLength: dist,
-          targetPixels: 3.6,
-          maxRatio: 0.075,
-          minWorld: 0.03,
-          maxWorld: 1.8,
-          baseRadius: 1.0
-        };
-        this.updateAdaptiveMesh(mA);
-        group.add(mA);
-
-        const mB = new THREE.Mesh(markerGeom, markerMat);
-        mB.position.copy(ptB);
-        mB.userData.isDimensionLine = true;
-        mB.userData.adaptive = {
-          type: 'sphere',
-          worldPoint: ptB.clone(),
-          featureLength: dist,
-          targetPixels: 3.6,
-          maxRatio: 0.075,
-          minWorld: 0.03,
-          maxWorld: 1.8,
-          baseRadius: 1.0
-        };
-        this.updateAdaptiveMesh(mB);
-        group.add(mB);
+        const dimColor = this.getDimensionColor();
+        group.add(this.createAdaptiveSphere(ptA, dimColor, { featureLength: dist, targetPixels: 3.6, maxRatio: 0.075, minWorld: 0.03, maxWorld: 1.8 }, 3021, true));
+        group.add(this.createAdaptiveSphere(ptB, dimColor, { featureLength: dist, targetPixels: 3.6, maxRatio: 0.075, minWorld: 0.03, maxWorld: 1.8 }, 3021, true));
 
         this.badges = [{
           id: 'measure-main',
@@ -4344,7 +4227,8 @@ export class MeasurementTool {
       const res = closestPointsBetweenSegments(edge1.p1, edge1.p2, edge2.p1, edge2.p2);
       if (res.dist > 0.05) {
         const mid = new THREE.Vector3().addVectors(res.pt1, res.pt2).multiplyScalar(0.5);
-        const dimRod = createThickLineMesh(res.pt1, res.pt2, 1.0, this.getDimensionColor(), !this.xray, true);
+        const dimColor = this.getDimensionColor();
+        const dimRod = createThickLineMesh(res.pt1, res.pt2, 1.0, dimColor, !this.xray, true);
         dimRod.userData.adaptive = {
           type: 'rod',
           worldPoint: mid,
@@ -4358,39 +4242,8 @@ export class MeasurementTool {
         this.updateAdaptiveMesh(dimRod);
         group.add(dimRod);
 
-        const markerGeom = new THREE.SphereGeometry(1.0, 16, 16);
-        const markerMat = new THREE.MeshBasicMaterial({ color: this.getDimensionColor(), depthTest: !this.xray });
-        const mA = new THREE.Mesh(markerGeom, markerMat);
-        mA.position.copy(res.pt1);
-        mA.userData.isDimensionLine = true;
-        mA.userData.adaptive = {
-          type: 'sphere',
-          worldPoint: res.pt1.clone(),
-          featureLength: res.dist,
-          targetPixels: 3.6,
-          maxRatio: 0.075,
-          minWorld: 0.03,
-          maxWorld: 1.8,
-          baseRadius: 1.0
-        };
-        this.updateAdaptiveMesh(mA);
-        group.add(mA);
-
-        const mB = new THREE.Mesh(markerGeom, markerMat);
-        mB.position.copy(res.pt2);
-        mB.userData.isDimensionLine = true;
-        mB.userData.adaptive = {
-          type: 'sphere',
-          worldPoint: res.pt2.clone(),
-          featureLength: res.dist,
-          targetPixels: 3.6,
-          maxRatio: 0.075,
-          minWorld: 0.03,
-          maxWorld: 1.8,
-          baseRadius: 1.0
-        };
-        this.updateAdaptiveMesh(mB);
-        group.add(mB);
+        group.add(this.createAdaptiveSphere(res.pt1, dimColor, { featureLength: res.dist, targetPixels: 3.6, maxRatio: 0.075, minWorld: 0.03, maxWorld: 1.8 }, 3021, true));
+        group.add(this.createAdaptiveSphere(res.pt2, dimColor, { featureLength: res.dist, targetPixels: 3.6, maxRatio: 0.075, minWorld: 0.03, maxWorld: 1.8 }, 3021, true));
       }
 
       const mid = new THREE.Vector3().addVectors(res.pt1, res.pt2).multiplyScalar(0.5);
@@ -4687,20 +4540,29 @@ export class MeasurementTool {
     return group;
   }
 
-  isFaceVisibleUnderPlane(faceData, plane) {
-    return isFaceVisibleUnderPlane(faceData, plane);
-  }
-
-  isEdgeVisibleUnderPlane(edgeData, plane) {
-    return isEdgeVisibleUnderPlane(edgeData, plane);
-  }
-
-  isCylinderVisibleUnderPlane(cylData, plane) {
-    return isCylinderVisibleUnderPlane(cylData, plane);
-  }
-
-  findVisibleCylinderAnchor(cylData, plane) {
-    return findVisibleCylinderAnchor(cylData, plane);
+  createAdaptiveSphere(pos, colorHex, adaptiveOpts, renderOrder = 3021, isDimensionLine = false, name = '') {
+    const geom = new THREE.SphereGeometry(1.0, 16, 16);
+    const mat = new THREE.MeshBasicMaterial({
+      color: colorHex,
+      depthTest: !this.xray,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -5,
+      polygonOffsetUnits: -5
+    });
+    const mesh = new THREE.Mesh(geom, mat);
+    mesh.position.copy(pos);
+    if (name) mesh.name = name;
+    if (isDimensionLine) mesh.userData.isDimensionLine = true;
+    mesh.renderOrder = renderOrder;
+    mesh.userData.adaptive = {
+      type: 'sphere',
+      worldPoint: pos.clone(),
+      baseRadius: 1.0,
+      ...adaptiveOpts
+    };
+    this.updateAdaptiveMesh(mesh);
+    return mesh;
   }
 
   /**
@@ -4820,7 +4682,7 @@ export class MeasurementTool {
 
     // 1b. Active single cylinder measurement
     if (this.currentMeasurement && this.currentMeasurement.type === 'cylinder_single' && this.currentMeasurement.cylData) {
-      const anchor = this.findVisibleCylinderAnchor(this.currentMeasurement.cylData, plane);
+      const anchor = findVisibleCylinderAnchor(this.currentMeasurement.cylData, plane);
       if (anchor && this.badges && this.badges.length > 0) {
         for (let i = 0; i < this.badges.length; i++) {
           if (this.badges[i].id === 'measure-main') {
@@ -4860,7 +4722,7 @@ export class MeasurementTool {
             }
           }
         } else if (sm.data && sm.data.type === 'cylinder_single' && sm.data.cylData) {
-          const anchor = this.findVisibleCylinderAnchor(sm.data.cylData, plane);
+          const anchor = findVisibleCylinderAnchor(sm.data.cylData, plane);
           if (anchor && sm.badges && sm.badges.length > 0) {
             for (let j = 0; j < sm.badges.length; j++) {
               sm.badges[j].worldPos.copy(anchor);
@@ -4890,7 +4752,6 @@ export class MeasurementTool {
   renderCylinderHighlight(cylData, colorHex, isHover = false, stepNumber = '1') {
     const group = new THREE.Group();
     group.name = isHover ? 'hoverCylinderHighlight' : `cylinderHighlight_${stepNumber}`;
-    const scale = this.getModelScale();
 
     // 1. Semi-transparent cylindrical mesh overlay
     if (cylData.cylinderGeometry) {
@@ -4970,31 +4831,13 @@ export class MeasurementTool {
       if (!center) center = cylData.topCenter || cylData.center || cylData.bottomCenter;
 
       if (center) {
-        // Center marker
-        const pinGeom = new THREE.SphereGeometry(1.0, 16, 16);
-        const pinMat = new THREE.MeshBasicMaterial({
-          color: colorHex,
-          depthTest: !this.xray,
-          depthWrite: false,
-          polygonOffset: true,
-          polygonOffsetFactor: -4,
-          polygonOffsetUnits: -4
-        });
-        const pin = new THREE.Mesh(pinGeom, pinMat);
-        pin.position.copy(center);
-        pin.renderOrder = 3020;
-        pin.userData.adaptive = {
-          type: 'sphere',
-          worldPoint: center.clone(),
+        group.add(this.createAdaptiveSphere(center, colorHex, {
           featureLength: cylData.radius * 2,
           targetPixels: 3.5,
           maxRatio: 0.06,
           minWorld: 0.03,
-          maxWorld: 1.5,
-          baseRadius: 1.0
-        };
-        this.updateAdaptiveMesh(pin);
-        group.add(pin);
+          maxWorld: 1.5
+        }, 3020));
 
         // Center crosshairs along U and V (subtle visible rods scaled with radius)
         const chLen = cylData.radius * 0.85;
@@ -5042,27 +4885,9 @@ export class MeasurementTool {
     const deltaDia = Math.abs(cyl1.diameter - cyl2.diameter);
     const radialClearance = Math.abs(cyl1.radius - cyl2.radius) - axisDist;
 
-    // 1. Solid dimension rod connecting centers or concentric rims
-    const markerGeom = new THREE.SphereGeometry(1.0, 16, 16);
-    const markerMat = new THREE.MeshBasicMaterial({
-      color: this.getDimensionColor(),
-      depthTest: !this.xray,
-      depthWrite: false,
-      polygonOffset: true,
-      polygonOffsetFactor: -5,
-      polygonOffsetUnits: -5
-    });
-
-    const m1 = new THREE.Mesh(markerGeom, markerMat);
-    m1.userData.isDimensionLine = true;
-    m1.renderOrder = 3021;
-
-    const m2 = new THREE.Mesh(markerGeom, markerMat);
-    m2.userData.isDimensionLine = true;
-    m2.renderOrder = 3021;
-
     let badgePos = new THREE.Vector3().addVectors(C1, C2).multiplyScalar(0.5);
     let badgeText = `Centros: ${axisDist.toFixed(2)} mm`;
+    const dimColor = this.getDimensionColor();
 
     if (isConcentric) {
       // Connect inner cylinder rim to outer cylinder rim along radial basis vector U
@@ -5072,7 +4897,7 @@ export class MeasurementTool {
       const dist = ptInner.distanceTo(ptOuter);
       const mid = new THREE.Vector3().addVectors(ptInner, ptOuter).multiplyScalar(0.5);
 
-      const dimLine = createThickLineMesh(ptInner, ptOuter, 1.0, this.getDimensionColor(), !this.xray, true);
+      const dimLine = createThickLineMesh(ptInner, ptOuter, 1.0, dimColor, !this.xray, true);
       dimLine.userData.adaptive = {
         type: 'rod',
         worldPoint: mid,
@@ -5086,31 +4911,8 @@ export class MeasurementTool {
       this.updateAdaptiveMesh(dimLine);
       group.add(dimLine);
 
-      m1.position.copy(ptInner);
-      m1.userData.adaptive = {
-        type: 'sphere',
-        worldPoint: ptInner.clone(),
-        featureLength: dist,
-        targetPixels: 3.6,
-        maxRatio: 0.075,
-        minWorld: 0.03,
-        maxWorld: 1.8,
-        baseRadius: 1.0
-      };
-      this.updateAdaptiveMesh(m1);
-
-      m2.position.copy(ptOuter);
-      m2.userData.adaptive = {
-        type: 'sphere',
-        worldPoint: ptOuter.clone(),
-        featureLength: dist,
-        targetPixels: 3.6,
-        maxRatio: 0.075,
-        minWorld: 0.03,
-        maxWorld: 1.8,
-        baseRadius: 1.0
-      };
-      this.updateAdaptiveMesh(m2);
+      group.add(this.createAdaptiveSphere(ptInner, dimColor, { featureLength: dist, targetPixels: 3.6, maxRatio: 0.075, minWorld: 0.03, maxWorld: 1.8 }, 3021, true));
+      group.add(this.createAdaptiveSphere(ptOuter, dimColor, { featureLength: dist, targetPixels: 3.6, maxRatio: 0.075, minWorld: 0.03, maxWorld: 1.8 }, 3021, true));
 
       badgePos = mid;
       badgeText = `Clearance: ${radialClearance.toFixed(2)} mm (ΔØ ${deltaDia.toFixed(2)} mm)`;
@@ -5118,7 +4920,7 @@ export class MeasurementTool {
       const dist = C1.distanceTo(C2);
       const mid = new THREE.Vector3().addVectors(C1, C2).multiplyScalar(0.5);
 
-      const dimLine = createThickLineMesh(C1, C2, 1.0, this.getDimensionColor(), !this.xray, true);
+      const dimLine = createThickLineMesh(C1, C2, 1.0, dimColor, !this.xray, true);
       dimLine.userData.adaptive = {
         type: 'rod',
         worldPoint: mid,
@@ -5132,39 +4934,14 @@ export class MeasurementTool {
       this.updateAdaptiveMesh(dimLine);
       group.add(dimLine);
 
-      m1.position.copy(C1);
-      m1.userData.adaptive = {
-        type: 'sphere',
-        worldPoint: C1.clone(),
-        featureLength: dist,
-        targetPixels: 3.6,
-        maxRatio: 0.075,
-        minWorld: 0.03,
-        maxWorld: 1.8,
-        baseRadius: 1.0
-      };
-      this.updateAdaptiveMesh(m1);
-
-      m2.position.copy(C2);
-      m2.userData.adaptive = {
-        type: 'sphere',
-        worldPoint: C2.clone(),
-        featureLength: dist,
-        targetPixels: 3.6,
-        maxRatio: 0.075,
-        minWorld: 0.03,
-        maxWorld: 1.8,
-        baseRadius: 1.0
-      };
-      this.updateAdaptiveMesh(m2);
+      group.add(this.createAdaptiveSphere(C1, dimColor, { featureLength: dist, targetPixels: 3.6, maxRatio: 0.075, minWorld: 0.03, maxWorld: 1.8 }, 3021, true));
+      group.add(this.createAdaptiveSphere(C2, dimColor, { featureLength: dist, targetPixels: 3.6, maxRatio: 0.075, minWorld: 0.03, maxWorld: 1.8 }, 3021, true));
 
       if (isNested) {
         badgeText = `Clearance: ${Math.max(0, radialClearance).toFixed(2)} mm | Axes: ${axisDist.toFixed(2)} mm`;
       }
     }
 
-    group.add(m1);
-    group.add(m2);
     this.visualsGroup.add(group);
 
     // 3. Floating 3D Badge
@@ -5242,7 +5019,6 @@ export class MeasurementTool {
   renderCADFaceHighlight(faceData, colorHex, isHover = false, stepNumber = '1') {
     const group = new THREE.Group();
     group.name = isHover ? 'hoverFaceHighlight' : `faceHighlight_${stepNumber}`;
-    const scale = this.getModelScale();
 
     const { span: faceSpan, minSpan: faceMinSpan } = getFaceDimensions(faceData);
 
@@ -5311,30 +5087,13 @@ export class MeasurementTool {
       const point = faceData.hitPoint;
       const normal = faceData.normal;
 
-      const pinGeom = new THREE.SphereGeometry(1.0, 16, 16);
-      const pinMat = new THREE.MeshBasicMaterial({
-        color: colorHex,
-        depthTest: !this.xray,
-        depthWrite: false,
-        polygonOffset: true,
-        polygonOffsetFactor: -5,
-        polygonOffsetUnits: -5
-      });
-      const pin = new THREE.Mesh(pinGeom, pinMat);
-      pin.position.copy(point);
-      pin.renderOrder = 3015;
-      pin.userData.adaptive = {
-        type: 'sphere',
-        worldPoint: point.clone(),
+      group.add(this.createAdaptiveSphere(point, colorHex, {
         featureLength: faceMinSpan,
         targetPixels: 3.0,
-        maxRatio: 0.08, // At most 8% of faceMinSpan radius (16% diameter)
+        maxRatio: 0.08,
         minWorld: 0.015,
-        maxWorld: 1.2,
-        baseRadius: 1.0
-      };
-      this.updateAdaptiveMesh(pin);
-      group.add(pin);
+        maxWorld: 1.2
+      }, 3015));
 
       // Adaptive Normal vector arrow: adapts to camera zoom and strictly capped by face size
       const arrowGroup = createAdaptiveArrowGroup(point, normal, colorHex, faceSpan, faceMinSpan, !this.xray, 3017);
@@ -5374,65 +5133,26 @@ export class MeasurementTool {
     group.add(rod);
 
     // 2. Spherical end markers
-    const sphereGeom = new THREE.SphereGeometry(1.0, 16, 16);
-    const sphereMat = new THREE.MeshBasicMaterial({
-      color: colorHex,
-      depthTest: !this.xray,
-      depthWrite: false,
-      polygonOffset: true,
-      polygonOffsetFactor: -5,
-      polygonOffsetUnits: -5
-    });
-
-    const m1 = new THREE.Mesh(sphereGeom, sphereMat);
-    m1.position.copy(edgeData.p1);
-    m1.renderOrder = isHover ? 3011 : 3015;
-    m1.userData.adaptive = {
-      type: 'sphere',
-      worldPoint: edgeData.p1.clone(),
-      featureLength: edgeLength,
-      targetPixels: isHover ? 2.8 : 3.6,
-      maxRatio: 0.075, // At most 7.5% of edge length radius (15% diameter)
-      minWorld: 0.03,
-      maxWorld: 1.8,
-      baseRadius: 1.0
-    };
-    this.updateAdaptiveMesh(m1);
-    group.add(m1);
-
-    const m2 = new THREE.Mesh(sphereGeom, sphereMat);
-    m2.position.copy(edgeData.p2);
-    m2.renderOrder = isHover ? 3011 : 3015;
-    m2.userData.adaptive = {
-      type: 'sphere',
-      worldPoint: edgeData.p2.clone(),
+    const endOrder = isHover ? 3011 : 3015;
+    const endOpts = {
       featureLength: edgeLength,
       targetPixels: isHover ? 2.8 : 3.6,
       maxRatio: 0.075,
       minWorld: 0.03,
-      maxWorld: 1.8,
-      baseRadius: 1.0
+      maxWorld: 1.8
     };
-    this.updateAdaptiveMesh(m2);
-    group.add(m2);
+    group.add(this.createAdaptiveSphere(edgeData.p1, colorHex, endOpts, endOrder));
+    group.add(this.createAdaptiveSphere(edgeData.p2, colorHex, endOpts, endOrder));
 
     // 3. Central selection pin (only rendered if edge is long enough >= 25mm to avoid overlap/clutter)
     if (!isHover && edgeData.midpoint && edgeLength >= 25.0) {
-      const pin = new THREE.Mesh(sphereGeom, sphereMat);
-      pin.position.copy(edgeData.midpoint);
-      pin.renderOrder = 3016;
-      pin.userData.adaptive = {
-        type: 'sphere',
-        worldPoint: edgeData.midpoint.clone(),
+      group.add(this.createAdaptiveSphere(edgeData.midpoint, colorHex, {
         featureLength: edgeLength,
         targetPixels: 2.4,
         maxRatio: 0.035,
         minWorld: 0.02,
-        maxWorld: 1.0,
-        baseRadius: 1.0
-      };
-      this.updateAdaptiveMesh(pin);
-      group.add(pin);
+        maxWorld: 1.0
+      }, 3016));
     }
 
     // Cut edges lie directly on the cutting plane: do not clip them so they stay 100% sharp and visible!
@@ -5492,30 +5212,13 @@ export class MeasurementTool {
     quadMesh.add(edgesLine);
 
     // 3. Central click pin
-    const pinGeom = new THREE.SphereGeometry(1.0, 16, 16);
-    const pinMat = new THREE.MeshBasicMaterial({
-      color: colorHex,
-      depthTest: !this.xray,
-      depthWrite: false,
-      polygonOffset: true,
-      polygonOffsetFactor: -5,
-      polygonOffsetUnits: -5
-    });
-    const pin = new THREE.Mesh(pinGeom, pinMat);
-    pin.position.copy(point);
-    pin.renderOrder = 3012;
-    pin.userData.adaptive = {
-      type: 'sphere',
-      worldPoint: point.clone(),
+    group.add(this.createAdaptiveSphere(point, colorHex, {
       featureLength: planeSize,
       targetPixels: 3.2,
       maxRatio: 0.08,
       minWorld: 0.02,
-      maxWorld: 1.2,
-      baseRadius: 1.0
-    };
-    this.updateAdaptiveMesh(pin);
-    group.add(pin);
+      maxWorld: 1.2
+    }, 3012));
 
     // 4. Adaptive Normal vector arrow indicating plane orientation
     const arrowGroup = createAdaptiveArrowGroup(point, normal, colorHex, planeSize, planeSize, !this.xray, 3014);
@@ -5534,8 +5237,8 @@ export class MeasurementTool {
   renderPlanesDimensionVisual(P1, n1, P2, n2, isParallel, perpDist, directDist, angleDeg, signedDist, face1 = null, face2 = null) {
     this.visualsGroup.clear();
     const group = new THREE.Group();
-    const scale = this.getModelScale();
     const plane = (this.viewer && this.viewer.sectionActive) ? this.viewer.sectionPlane : null;
+    const dimColor = this.getDimensionColor();
 
     if (isParallel) {
       // Dynamically find visible anchor pair (Q2 on Plane 2, Q1 on Plane 1)
@@ -5544,7 +5247,7 @@ export class MeasurementTool {
       if (perpDist >= 0.05) {
         const mid = new THREE.Vector3().addVectors(Q2, Q1).multiplyScalar(0.5);
         // 1. Solid perpendicular dimension rod
-        const perpLine = createThickLineMesh(Q2, Q1, 1.0, this.getDimensionColor(), !this.xray, true);
+        const perpLine = createThickLineMesh(Q2, Q1, 1.0, dimColor, !this.xray, true);
         perpLine.name = 'dimRod';
         perpLine.userData.adaptive = {
           type: 'rod',
@@ -5560,51 +5263,9 @@ export class MeasurementTool {
         group.add(perpLine);
 
         // 2. Dimension end markers at Q2 and Q1
-        const markerGeom = new THREE.SphereGeometry(1.0, 16, 16);
-        const markerMat = new THREE.MeshBasicMaterial({
-          color: this.getDimensionColor(),
-          depthTest: !this.xray,
-          depthWrite: false,
-          polygonOffset: true,
-          polygonOffsetFactor: -5,
-          polygonOffsetUnits: -5
-        });
-
-        const mP2 = new THREE.Mesh(markerGeom, markerMat);
-        mP2.position.copy(Q2);
-        mP2.name = 'markerQ2';
-        mP2.userData.isDimensionLine = true;
-        mP2.renderOrder = 3021;
-        mP2.userData.adaptive = {
-          type: 'sphere',
-          worldPoint: Q2.clone(),
-          featureLength: perpDist,
-          targetPixels: 3.6,
-          maxRatio: 0.075,
-          minWorld: 0.03,
-          maxWorld: 1.8,
-          baseRadius: 1.0
-        };
-        this.updateAdaptiveMesh(mP2);
-        group.add(mP2);
-
-        const mProj = new THREE.Mesh(markerGeom, markerMat);
-        mProj.position.copy(Q1);
-        mProj.name = 'markerQ1';
-        mProj.userData.isDimensionLine = true;
-        mProj.renderOrder = 3021;
-        mProj.userData.adaptive = {
-          type: 'sphere',
-          worldPoint: Q1.clone(),
-          featureLength: perpDist,
-          targetPixels: 3.6,
-          maxRatio: 0.075,
-          minWorld: 0.03,
-          maxWorld: 1.8,
-          baseRadius: 1.0
-        };
-        this.updateAdaptiveMesh(mProj);
-        group.add(mProj);
+        const markerOpts = { featureLength: perpDist, targetPixels: 3.6, maxRatio: 0.075, minWorld: 0.03, maxWorld: 1.8 };
+        group.add(this.createAdaptiveSphere(Q2, dimColor, markerOpts, 3021, true, 'markerQ2'));
+        group.add(this.createAdaptiveSphere(Q1, dimColor, markerOpts, 3021, true, 'markerQ1'));
 
         // 3. Extension projection reference line on Plane 1 (if P1 is visible and displaced from Q1)
         if (!plane || plane.distanceToPoint(P1) >= -0.005) {
@@ -5641,7 +5302,7 @@ export class MeasurementTool {
         }];
       } else {
         // Coplanar faces: connecting rod between P1 and P2
-        const coplanarLine = createThickLineMesh(P1, P2, 1.0, this.getDimensionColor(), !this.xray, true);
+        const coplanarLine = createThickLineMesh(P1, P2, 1.0, dimColor, !this.xray, true);
         coplanarLine.name = 'dimRod';
         coplanarLine.userData.adaptive = {
           type: 'rod',
@@ -5669,7 +5330,7 @@ export class MeasurementTool {
       }
     } else {
       // Angled faces: connecting rod between P1 and P2
-      const line = createThickLineMesh(P1, P2, 0.85, this.getDimensionColor(), !this.xray, true);
+      const line = createThickLineMesh(P1, P2, 0.85, dimColor, !this.xray, true);
       line.name = 'dimRod';
       group.add(line);
 
@@ -5692,27 +5353,11 @@ export class MeasurementTool {
    * Prominent visual marker pin for P1 or P2
    */
   renderPointMarker(point, colorHex, labelNumber) {
-    const geom = new THREE.SphereGeometry(1.0, 16, 16);
-    const mat = new THREE.MeshBasicMaterial({
-      color: colorHex,
-      depthTest: !this.xray,
-      depthWrite: false,
-      polygonOffset: true,
-      polygonOffsetFactor: -5,
-      polygonOffsetUnits: -5
-    });
-    const sphere = new THREE.Mesh(geom, mat);
-    sphere.position.copy(point);
-    sphere.renderOrder = 3010;
-    sphere.userData.adaptive = {
-      type: 'sphere',
-      worldPoint: point.clone(),
+    const sphere = this.createAdaptiveSphere(point, colorHex, {
       targetPixels: 4.0,
       minWorld: 0.03,
-      maxWorld: 2.0,
-      baseRadius: 1.0
-    };
-    this.updateAdaptiveMesh(sphere);
+      maxWorld: 2.0
+    }, 3010);
     this.selectionGroup.add(sphere);
 
     // Subtle billboarded outer ring
@@ -5744,9 +5389,10 @@ export class MeasurementTool {
     const group = new THREE.Group();
     const dist = p1.distanceTo(p2);
     const midpoint = new THREE.Vector3().addVectors(p1, p2).multiplyScalar(0.5);
+    const dimColor = this.getDimensionColor();
 
     // 1. Solid dimension rod
-    const line = createThickLineMesh(p1, p2, 1.0, this.getDimensionColor(), !this.xray, true);
+    const line = createThickLineMesh(p1, p2, 1.0, dimColor, !this.xray, true);
     line.userData.adaptive = {
       type: 'rod',
       worldPoint: midpoint.clone(),
@@ -5761,49 +5407,9 @@ export class MeasurementTool {
     group.add(line);
 
     // 2. End markers (crisp CAD terminal dots)
-    const markerGeom = new THREE.SphereGeometry(1.0, 16, 16);
-    const markerMat = new THREE.MeshBasicMaterial({
-      color: this.getDimensionColor(),
-      depthTest: !this.xray,
-      depthWrite: false,
-      polygonOffset: true,
-      polygonOffsetFactor: -5,
-      polygonOffsetUnits: -5
-    });
-
-    const m1 = new THREE.Mesh(markerGeom, markerMat);
-    m1.position.copy(p1);
-    m1.userData.isDimensionLine = true;
-    m1.renderOrder = 3026;
-    m1.userData.adaptive = {
-      type: 'sphere',
-      worldPoint: p1.clone(),
-      featureLength: dist,
-      targetPixels: 3.6,
-      maxRatio: 0.075,
-      minWorld: 0.03,
-      maxWorld: 1.8,
-      baseRadius: 1.0
-    };
-    this.updateAdaptiveMesh(m1);
-    group.add(m1);
-
-    const m2 = new THREE.Mesh(markerGeom, markerMat);
-    m2.position.copy(p2);
-    m2.userData.isDimensionLine = true;
-    m2.renderOrder = 3026;
-    m2.userData.adaptive = {
-      type: 'sphere',
-      worldPoint: p2.clone(),
-      featureLength: dist,
-      targetPixels: 3.6,
-      maxRatio: 0.075,
-      minWorld: 0.03,
-      maxWorld: 1.8,
-      baseRadius: 1.0
-    };
-    this.updateAdaptiveMesh(m2);
-    group.add(m2);
+    const markerOpts = { featureLength: dist, targetPixels: 3.6, maxRatio: 0.075, minWorld: 0.03, maxWorld: 1.8 };
+    group.add(this.createAdaptiveSphere(p1, dimColor, markerOpts, 3026, true));
+    group.add(this.createAdaptiveSphere(p2, dimColor, markerOpts, 3026, true));
 
     this.visualsGroup.add(group);
 
@@ -5847,7 +5453,7 @@ export class MeasurementTool {
       if (faces && faces.length > 0) {
         for (let i = 0; i < faces.length; i++) {
           const face = faces[i];
-          if (!this.isFaceVisibleUnderPlane(face, plane)) {
+          if (!isFaceVisibleUnderPlane(face, plane)) {
             return false;
           }
         }
@@ -5858,7 +5464,7 @@ export class MeasurementTool {
       if (edges && edges.length > 0) {
         for (let i = 0; i < edges.length; i++) {
           const edge = edges[i];
-          if (!this.isEdgeVisibleUnderPlane(edge, plane)) {
+          if (!isEdgeVisibleUnderPlane(edge, plane)) {
             return false;
           }
         }
@@ -5869,7 +5475,7 @@ export class MeasurementTool {
       if (cylinders && cylinders.length > 0) {
         for (let i = 0; i < cylinders.length; i++) {
           const cyl = cylinders[i];
-          if (!this.isCylinderVisibleUnderPlane(cyl, plane)) {
+          if (!isCylinderVisibleUnderPlane(cyl, plane)) {
             return false;
           }
         }
@@ -5947,15 +5553,15 @@ export class MeasurementTool {
       }
       if (this.viewer && this.viewer.sectionActive && this.viewer.sectionPlane) {
         if (this.firstSelection.faceData) {
-          if (!this.isFaceVisibleUnderPlane(this.firstSelection.faceData, this.viewer.sectionPlane)) {
+          if (!isFaceVisibleUnderPlane(this.firstSelection.faceData, this.viewer.sectionPlane)) {
             firstVisible = false;
           }
         } else if (this.firstSelection.edgeData) {
-          if (!this.isEdgeVisibleUnderPlane(this.firstSelection.edgeData, this.viewer.sectionPlane)) {
+          if (!isEdgeVisibleUnderPlane(this.firstSelection.edgeData, this.viewer.sectionPlane)) {
             firstVisible = false;
           }
         } else if (this.firstSelection.cylData) {
-          if (!this.isCylinderVisibleUnderPlane(this.firstSelection.cylData, this.viewer.sectionPlane)) {
+          if (!isCylinderVisibleUnderPlane(this.firstSelection.cylData, this.viewer.sectionPlane)) {
             firstVisible = false;
           }
         } else if (firstPt) {
@@ -5997,7 +5603,7 @@ export class MeasurementTool {
         // 1. If badge is attached to cylinders, verify all cylinders are at least partially visible
         if (badge.targetCylinders && badge.targetCylinders.length > 0) {
           for (let c = 0; c < badge.targetCylinders.length; c++) {
-            if (!this.isCylinderVisibleUnderPlane(badge.targetCylinders[c], plane)) {
+            if (!isCylinderVisibleUnderPlane(badge.targetCylinders[c], plane)) {
               canShow = false;
               break;
             }
@@ -6007,7 +5613,7 @@ export class MeasurementTool {
         // 2. If badge is attached to faces, verify all faces are at least partially visible
         if (canShow && badge.targetFaces && badge.targetFaces.length > 0) {
           for (let f = 0; f < badge.targetFaces.length; f++) {
-            if (!this.isFaceVisibleUnderPlane(badge.targetFaces[f], plane)) {
+            if (!isFaceVisibleUnderPlane(badge.targetFaces[f], plane)) {
               canShow = false;
               break;
             }
@@ -6017,7 +5623,7 @@ export class MeasurementTool {
         // 3. If badge is attached to edges, verify all edges are at least partially visible
         if (canShow && badge.targetEdges && badge.targetEdges.length > 0) {
           for (let e = 0; e < badge.targetEdges.length; e++) {
-            if (!this.isEdgeVisibleUnderPlane(badge.targetEdges[e], plane)) {
+            if (!isEdgeVisibleUnderPlane(badge.targetEdges[e], plane)) {
               canShow = false;
               break;
             }

@@ -696,10 +696,6 @@ export class Viewer {
     return null;
   }
 
-  getOrbitAction(desiredAction, isShift) {
-    return this.getControlsAction(desiredAction, isShift);
-  }
-
   applyNavigationStyle() {
     if (!this.controls) return;
     const style = this.navigationStyle || 'orbit';
@@ -961,7 +957,9 @@ export class Viewer {
       if (typeof this.onModifierChange === 'function') {
         this.onModifierChange(true);
       }
-      event.preventDefault(); // Stop browser / window manager Alt menu
+      if (this.isPointerOver) {
+        event.preventDefault(); // Stop browser / window manager Alt menu when over canvas
+      }
     } else if (event.key === 'Escape') {
       this.resetModifiers();
     }
@@ -1223,10 +1221,6 @@ export class Viewer {
     }
 
     return false;
-  }
-
-  isCameraMoving() {
-    return this.isPivotIndicatorVisible();
   }
 
   setShowPivotAlways(show) {
@@ -1617,14 +1611,8 @@ export class Viewer {
     if (this.model && this.model.objects) {
       const mo = this.findModelObjectForThreeObject(mesh);
       if (mo) {
-        if (mo.GetVisibility && !mo.GetVisibility()) return false;
         if (mo.object3d && mo.object3d.visible === false) return false;
-
-        let curMo = mo.parent;
-        while (curMo) {
-          if (curMo.GetVisibility && !curMo.GetVisibility()) return false;
-          curMo = curMo.parent;
-        }
+        if (mo.GetVisibility && !mo.GetVisibility()) return false;
 
         // 3. If isolation is active, only the isolated object(s) and their descendants are visible
         if (this.isolatedObjects && this.isolatedObjects.size > 0) {
@@ -1662,14 +1650,17 @@ export class Viewer {
     if (!threeObj || !this.model || !this.model.objects) return null;
     let curr = threeObj;
     while (curr && curr !== this.scene) {
-      for (const mo of this.model.objects) {
-        if (mo.object3d === curr || (mo.object3d && mo.object3d.uuid === curr.uuid)) {
-          return mo;
-        }
+      if (curr.userData && curr.userData.modelObject) {
+        return curr.userData.modelObject;
       }
       if (this.model.findObjectByMeshUuid) {
         const byUuid = this.model.findObjectByMeshUuid(curr.uuid);
         if (byUuid) return byUuid;
+      }
+      for (const mo of this.model.objects) {
+        if (mo.object3d === curr || (mo.object3d && mo.object3d.uuid === curr.uuid)) {
+          return mo;
+        }
       }
       curr = curr.parent;
     }
@@ -2018,18 +2009,13 @@ export class Viewer {
     });
 
     const fcProperties = [];
-    if (modelObject.properties) {
-      try {
-        if (typeof modelObject.properties.GetProperties === 'function') {
-          const props = modelObject.properties.GetProperties();
-          for (const p of props) {
-            if (p && p.name) {
-              fcProperties.push({ name: p.name, value: String(p.value) });
-            }
+    if (Array.isArray(modelObject.propertyGroups)) {
+      for (const pg of modelObject.propertyGroups) {
+        for (const p of (pg?.properties || [])) {
+          if (p && p.name) {
+            fcProperties.push({ name: p.name, value: String(p.value) });
           }
         }
-      } catch (e) {
-        // ignore
       }
     }
 
@@ -2058,6 +2044,8 @@ export class Viewer {
   }
 
   destroy() {
+    this.clearSectionCapsAndStencils();
+    this.disposeCustomPlaneHelper();
     if (this.sectionTransformControl) {
       this.sectionTransformControl.detach();
       this.sectionTransformControl.dispose();
@@ -2364,6 +2352,12 @@ export class Viewer {
       this.scene.remove(this.stencilGroup);
       this.stencilGroup = null;
     }
+    if (this._stencilMaterials) {
+      for (const mat of this._stencilMaterials) {
+        mat.dispose();
+      }
+      this._stencilMaterials = null;
+    }
 
     if (this.capGroup) {
       this.scene.remove(this.capGroup);
@@ -2384,10 +2378,6 @@ export class Viewer {
     if (this.renderer) {
       this.renderer.clearStencil();
     }
-  }
-
-  clearStencilMeshes() {
-    this.clearSectionCapsAndStencils();
   }
 
   getIntersectingMeshUuids() {
@@ -2519,36 +2509,17 @@ export class Viewer {
     stencilFrontMat.stencilZFail = THREE.DecrementWrapStencilOp;
     stencilFrontMat.stencilZPass = THREE.DecrementWrapStencilOp;
 
+    baseMat.dispose();
+    this._stencilMaterials = [stencilBackMat, stencilFrontMat];
+
     if (!this._partIndexMap || this._partIndexMap.size === 0) {
       this.initPartIndexMap();
     }
 
+    let unifiedCapMat = null;
     if (isUnified) {
-      // 1. UNIFIED CAD SECTION (Industry Standard, rock-solid 60 FPS):
-      // All intersecting meshes share a single stencil pass, and ONE cap quad covers the plane.
-      for (const [, partData] of partMap.entries()) {
-        for (const mesh of partData.meshes) {
-          const mBack = new THREE.Mesh(mesh.geometry, stencilBackMat);
-          mBack.matrix.copy(mesh.matrixWorld);
-          mBack.matrixAutoUpdate = false;
-          mBack.frustumCulled = false;
-          mBack.renderOrder = 10;
-          mBack.userData.isStencilMesh = true;
-          this.stencilGroup.add(mBack);
-
-          const mFront = new THREE.Mesh(mesh.geometry, stencilFrontMat);
-          mFront.matrix.copy(mesh.matrixWorld);
-          mFront.matrixAutoUpdate = false;
-          mFront.frustumCulled = false;
-          mFront.renderOrder = 10;
-          mFront.userData.isStencilMesh = true;
-          this.stencilGroup.add(mFront);
-        }
-      }
-
       const colorInfo = this.getSectionPartColorInfo(null, 0, null);
-
-      const capMat = new THREE.ShaderMaterial({
+      unifiedCapMat = new THREE.ShaderMaterial({
         vertexShader: HATCH_VERTEX_SHADER,
         fragmentShader: HATCH_FRAGMENT_SHADER,
         extensions: {
@@ -2575,51 +2546,47 @@ export class Viewer {
         polygonOffsetFactor: -1.5,
         polygonOffsetUnits: -3.0
       });
+      this.sectionCapMaterials.push(unifiedCapMat);
+    }
 
-      this.sectionCapMaterials.push(capMat);
+    // Per-part stencil isolation: Each intersecting part gets its dedicated stencil pass
+    // and cap quad, followed by renderer.clearStencil(). This prevents any non-manifold
+    // boundary edges in outer parts (e.g. tanks or shells) from leaking into inner parts (e.g. stator rings).
+    let activePartIdx = 0;
+    for (const [key, partData] of partMap.entries()) {
+      const { modelObject, meshes } = partData;
+      const stencilRenderOrder = 10 + activePartIdx * 2;
+      const capRenderOrder = 11 + activePartIdx * 2;
 
-      const capMesh = new THREE.Mesh(this.sharedCapGeometry, capMat);
-      capMesh.renderOrder = 11;
-      capMesh.frustumCulled = false;
-      capMesh.userData.isCapMesh = true;
-      capMesh.onAfterRender = (renderer) => {
-        renderer.clearStencil();
-      };
+      for (const mesh of meshes) {
+        const mBack = new THREE.Mesh(mesh.geometry, stencilBackMat);
+        mBack.matrix.copy(mesh.matrixWorld);
+        mBack.matrixWorld.copy(mesh.matrixWorld);
+        mBack.matrixAutoUpdate = false;
+        mBack.matrixWorldNeedsUpdate = false;
+        mBack.frustumCulled = false;
+        mBack.renderOrder = stencilRenderOrder;
+        mBack.userData.isStencilMesh = true;
+        this.stencilGroup.add(mBack);
 
-      this.capGroup.add(capMesh);
+        const mFront = new THREE.Mesh(mesh.geometry, stencilFrontMat);
+        mFront.matrix.copy(mesh.matrixWorld);
+        mFront.matrixWorld.copy(mesh.matrixWorld);
+        mFront.matrixAutoUpdate = false;
+        mFront.matrixWorldNeedsUpdate = false;
+        mFront.frustumCulled = false;
+        mFront.renderOrder = stencilRenderOrder;
+        mFront.userData.isStencilMesh = true;
+        this.stencilGroup.add(mFront);
+      }
 
-    } else {
-      // 2. MULTI-COLOR MODE (Pastel / Vivid, Spatially Culled for 60 FPS):
-      // Each intersecting part gets its distinct color and render order.
-      // NO per-part renderer.clearStencil() - ReplaceStencilOp resets stencil automatically.
-      let activePartIdx = 0;
-      for (const [key, partData] of partMap.entries()) {
-        const { modelObject, meshes } = partData;
+      let capMat;
+      if (isUnified) {
+        capMat = unifiedCapMat;
+      } else {
         const stableIndex = this._partIndexMap.has(key) ? this._partIndexMap.get(key) : activePartIdx;
         const colorInfo = this.getSectionPartColorInfo(modelObject, stableIndex, meshes[0]);
-
-        const stencilRenderOrder = 10 + activePartIdx * 2;
-        const capRenderOrder = 11 + activePartIdx * 2;
-
-        for (const mesh of meshes) {
-          const mBack = new THREE.Mesh(mesh.geometry, stencilBackMat);
-          mBack.matrix.copy(mesh.matrixWorld);
-          mBack.matrixAutoUpdate = false;
-          mBack.frustumCulled = false;
-          mBack.renderOrder = stencilRenderOrder;
-          mBack.userData.isStencilMesh = true;
-          this.stencilGroup.add(mBack);
-
-          const mFront = new THREE.Mesh(mesh.geometry, stencilFrontMat);
-          mFront.matrix.copy(mesh.matrixWorld);
-          mFront.matrixAutoUpdate = false;
-          mFront.frustumCulled = false;
-          mFront.renderOrder = stencilRenderOrder;
-          mFront.userData.isStencilMesh = true;
-          this.stencilGroup.add(mFront);
-        }
-
-        const capMat = new THREE.ShaderMaterial({
+        capMat = new THREE.ShaderMaterial({
           vertexShader: HATCH_VERTEX_SHADER,
           fragmentShader: HATCH_FRAGMENT_SHADER,
           extensions: {
@@ -2646,24 +2613,21 @@ export class Viewer {
           polygonOffsetFactor: -1.5,
           polygonOffsetUnits: -3.0
         });
-
         this.sectionCapMaterials.push(capMat);
-
-        const capMesh = new THREE.Mesh(this.sharedCapGeometry, capMat);
-        capMesh.renderOrder = capRenderOrder;
-        capMesh.frustumCulled = false;
-        capMesh.userData.isCapMesh = true;
-        capMesh.userData.modelObject = modelObject;
-        capMesh.userData.targetMesh = meshes[0];
-
-        this.capGroup.add(capMesh);
-        activePartIdx++;
       }
 
-      // Single end-of-group stencil clear once per frame
-      this.capGroup.onAfterRender = (renderer) => {
+      const capMesh = new THREE.Mesh(this.sharedCapGeometry, capMat);
+      capMesh.renderOrder = capRenderOrder;
+      capMesh.frustumCulled = false;
+      capMesh.userData.isCapMesh = true;
+      capMesh.userData.modelObject = modelObject;
+      capMesh.userData.targetMesh = meshes[0];
+      capMesh.onAfterRender = (renderer) => {
         renderer.clearStencil();
       };
+
+      this.capGroup.add(capMesh);
+      activePartIdx++;
     }
 
     this.scene.add(this.stencilGroup);
@@ -2702,30 +2666,37 @@ export class Viewer {
     }
   }
 
-  updateCapMeshTransform() {
-    if (!this.capGroup || !this.sectionPlane) return;
+  _alignGroupToSectionPlane(group) {
+    if (!group || !this.sectionPlane) return;
     const bounds = this.getModelBounds();
     if (this.sectionAxis === 'x') {
-      this.capGroup.position.set(this.sectionOffset, bounds.center.y, bounds.center.z);
+      group.position.set(this.sectionOffset, bounds.center.y, bounds.center.z);
     } else if (this.sectionAxis === 'y') {
-      this.capGroup.position.set(bounds.center.x, this.sectionOffset, bounds.center.z);
+      group.position.set(bounds.center.x, this.sectionOffset, bounds.center.z);
     } else {
-      this.capGroup.position.set(bounds.center.x, bounds.center.y, this.sectionOffset);
+      group.position.set(bounds.center.x, bounds.center.y, this.sectionOffset);
     }
-    const target = this.capGroup.position.clone().sub(this.sectionPlane.normal);
-    if (Math.abs(this.sectionPlane.normal.y) > 0.9) {
-      this.capGroup.up.set(0, 0, 1);
-    } else {
-      this.capGroup.up.set(0, 1, 0);
-    }
-    this.capGroup.lookAt(target);
+    const target = group.position.clone().sub(this.sectionPlane.normal);
+    group.up.set(0, Math.abs(this.sectionPlane.normal.y) > 0.9 ? 0 : 1, Math.abs(this.sectionPlane.normal.y) > 0.9 ? 1 : 0);
+    group.lookAt(target);
+  }
+
+  updateCapMeshTransform() {
+    this._alignGroupToSectionPlane(this.capGroup);
+  }
+
+  disposeCustomPlaneHelper() {
+    if (!this.customPlaneHelper) return;
+    this.scene.remove(this.customPlaneHelper);
+    this.customPlaneHelper.traverse(node => {
+      if (node.geometry) node.geometry.dispose();
+      if (node.material) node.material.dispose();
+    });
+    this.customPlaneHelper = null;
   }
 
   buildCustomPlaneHelper(maxDim) {
-    if (this.customPlaneHelper) {
-      this.scene.remove(this.customPlaneHelper);
-      this.customPlaneHelper = null;
-    }
+    this.disposeCustomPlaneHelper();
 
     const group = new THREE.Group();
     group.name = 'customSectionPlaneHelper';
@@ -2779,22 +2750,7 @@ export class Viewer {
   }
 
   updateCustomPlaneHelperTransform() {
-    if (!this.customPlaneHelper || !this.sectionPlane) return;
-    const bounds = this.getModelBounds();
-    if (this.sectionAxis === 'x') {
-      this.customPlaneHelper.position.set(this.sectionOffset, bounds.center.y, bounds.center.z);
-    } else if (this.sectionAxis === 'y') {
-      this.customPlaneHelper.position.set(bounds.center.x, this.sectionOffset, bounds.center.z);
-    } else {
-      this.customPlaneHelper.position.set(bounds.center.x, bounds.center.y, this.sectionOffset);
-    }
-    const target = this.customPlaneHelper.position.clone().sub(this.sectionPlane.normal);
-    if (Math.abs(this.sectionPlane.normal.y) > 0.9) {
-      this.customPlaneHelper.up.set(0, 0, 1);
-    } else {
-      this.customPlaneHelper.up.set(0, 1, 0);
-    }
-    this.customPlaneHelper.lookAt(target);
+    this._alignGroupToSectionPlane(this.customPlaneHelper);
   }
 
   customizeSectionGizmoToUnidirectional() {
@@ -3203,11 +3159,7 @@ export class Viewer {
       }
 
       this.clearSectionCapsAndStencils();
-
-      if (this.customPlaneHelper) {
-        this.scene.remove(this.customPlaneHelper);
-        this.customPlaneHelper = null;
-      }
+      this.disposeCustomPlaneHelper();
 
       if (this.sectionTransformControl) {
         this.updateSectionGizmoTransform();
