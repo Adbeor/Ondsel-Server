@@ -4,4 +4,4 @@
 
 [submodule "FC-Worker"]
 	path = FC-Worker
-	url = https://github.com/FreeCAD/FC-Worker.git
+	url = https://github.com/Adbeor/FC-Worker.git
