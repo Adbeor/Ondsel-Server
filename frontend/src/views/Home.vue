@@ -13,6 +13,13 @@ SPDX-License-Identifier: AGPL-3.0-or-later
         location="start"
       >Open a file</v-tooltip>
     </v-btn> -->
+    <v-btn icon flat :color="isTreeOpen ? 'primary' : undefined" :variant="isTreeOpen ? 'tonal' : 'text'" @click="isTreeOpen = !isTreeOpen">
+      <v-icon :color="isTreeOpen ? 'primary' : 'on-surface'">mdi-file-tree</v-icon>
+      <v-tooltip
+        activator="parent"
+        location="start"
+      >{{ isTreeOpen ? 'Hide Model Tree' : 'Show Model Tree' }}</v-tooltip>
+    </v-btn>
     <v-btn icon flat @click="modelInfoDrawerClicked">
       <v-icon>mdi-information-outline</v-icon>
       <v-tooltip
@@ -86,7 +93,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
     </v-btn> -->
   </v-navigation-drawer>
   <ModelViewer ref="modelViewer" @model:loaded="modelLoaded" @object:clicked="objectClicked" @section:changed="val => isSectionActive = val" @measure:changed="val => isMeasureActive = val" @export:requested="openExportModelDialog"/>
-  <ObjectsListView ref="objectListView" :model="model" @select-given-object="objectSelected" />
+  <ObjectsListView ref="objectListView" v-model="isTreeOpen" :model="model" @select-given-object="objectSelected" />
   <div class="text-center">
     <v-dialog
       v-model="dialog"
@@ -309,6 +316,7 @@ export default {
     isReloadingOBJ: false,
     isSectionActive: false,
     isMeasureActive: false,
+    isTreeOpen: true,
     error: '',
     manageSharedModelsDrawer: false,
     isDrawerOpen: false,

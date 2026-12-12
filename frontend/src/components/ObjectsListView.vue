@@ -8,254 +8,261 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 <template>
   <div
     v-if="model3d"
-    class="cad-tree-wrapper"
-    @contextmenu.prevent="openWorkspaceContextMenu($event)"
+    class="cad-tree-dock"
+    :class="{ 'cad-tree-dock--closed': !isOpen }"
   >
-    <!-- Collapsed Floating Pill -->
-    <v-btn
-      v-if="isCollapsed"
-      variant="elevated"
-      elevation="6"
-      rounded="pill"
-      size="small"
-      class="cad-tree-toggle-pill text-none font-weight-medium"
-      prepend-icon="mdi-file-tree"
-      @click="isCollapsed = false"
+    <!-- Sliding Container (panel + attached side pull-tab) -->
+    <div
+      class="cad-tree-slider"
+      :class="{ 'cad-tree-slider--resizing': isResizing }"
+      :style="{
+        width: `${panelWidth}px`,
+        transform: isOpen ? 'translateX(0)' : `translateX(${panelWidth}px)`
+      }"
     >
-      Model Tree
-      <v-chip size="x-small" color="primary" variant="tonal" class="ml-2 font-weight-bold">
-        {{ totalObjectCount }}
-      </v-chip>
-      <v-chip v-if="selectedCount > 0" size="x-small" color="success" variant="flat" class="ml-1 font-weight-bold">
-        {{ selectedCount }} sel.
-      </v-chip>
-    </v-btn>
-
-    <!-- Expanded CAD Tree Panel -->
-    <v-card
-      v-else
-      elevation="8"
-      rounded="lg"
-      class="cad-tree-card d-flex flex-column"
-    >
-      <!-- Header -->
-      <div class="cad-tree-header d-flex align-center justify-space-between px-2 py-1">
-        <div class="d-flex align-center overflow-hidden">
-          <v-icon size="16" color="primary" class="mr-1 flex-shrink-0">mdi-file-tree</v-icon>
-          <span class="text-caption font-weight-bold text-truncate">Model Tree</span>
-          <v-chip
-            size="x-small"
-            variant="tonal"
-            color="primary"
-            class="ml-1 px-1 font-weight-bold"
-            style="height: 18px; font-size: 10px;"
-          >
-            {{ searchQueryTrimmed ? `${visibleRows.length}/${totalObjectCount}` : totalObjectCount }}
-          </v-chip>
-          <v-chip
-            v-if="selectedCount > 0"
-            size="x-small"
-            variant="flat"
-            color="primary"
-            class="ml-1 px-1 font-weight-bold"
-            style="height: 18px; font-size: 10px;"
-          >
-            {{ selectedCount }} sel.
-          </v-chip>
-        </div>
-
-        <div class="d-flex align-center flex-shrink-0">
-          <v-btn
-            v-if="hasNestedNodes"
-            :icon="allExpanded ? 'mdi-collapse-all-outline' : 'mdi-expand-all-outline'"
-            size="x-small"
-            variant="text"
-            density="compact"
-            @click="toggleExpandAll"
-          >
-            <v-icon size="16">{{ allExpanded ? 'mdi-collapse-all-outline' : 'mdi-expand-all-outline' }}</v-icon>
-            <v-tooltip activator="parent" location="bottom">
-              {{ allExpanded ? 'Collapse all' : 'Expand all' }}
-            </v-tooltip>
-          </v-btn>
-
-          <v-btn
-            icon
-            size="x-small"
-            variant="text"
-            density="compact"
-            @click="showAllObjects"
-          >
-            <v-icon size="16">mdi-eye-check-outline</v-icon>
-            <v-tooltip activator="parent" location="bottom">Show all parts</v-tooltip>
-          </v-btn>
-
-          <v-btn
-            v-if="selectedCount > 0"
-            icon
-            size="x-small"
-            variant="text"
-            density="compact"
-            color="warning"
-            @click="clearSelection"
-          >
-            <v-icon size="16">mdi-select-off</v-icon>
-            <v-tooltip activator="parent" location="bottom">Clear selection ({{ selectedCount }})</v-tooltip>
-          </v-btn>
-
-          <v-btn
-            icon
-            size="x-small"
-            variant="text"
-            density="compact"
-            @click="isCollapsed = true"
-          >
-            <v-icon size="16">mdi-chevron-left</v-icon>
-            <v-tooltip activator="parent" location="bottom">Collapse tree</v-tooltip>
-          </v-btn>
-        </div>
-      </div>
-
-      <!-- Search Filter -->
-      <div class="px-2 pb-1 pt-1">
-        <v-text-field
-          v-model="searchQuery"
-          density="compact"
-          variant="outlined"
-          placeholder="Filter parts..."
-          prepend-inner-icon="mdi-magnify"
-          clearable
-          hide-details
-          single-line
-          class="cad-tree-search"
-          @keydown.stop
-        />
-      </div>
-
-      <v-divider />
-
-      <!-- Tree List -->
-      <div
-        class="cad-tree-list flex-grow-1 overflow-y-auto py-1"
-        @contextmenu.prevent.stop="openWorkspaceContextMenu($event)"
+      <!-- Attached Pull Tab on the Left Edge -->
+      <button
+        type="button"
+        class="cad-tree-pull-tab"
+        :title="isOpen ? 'Hide Model Tree' : `Open Model Tree (${totalObjectCount} parts)`"
+        @click="toggleOpen"
       >
+        <v-icon size="16">{{ isOpen ? 'mdi-chevron-right' : 'mdi-chevron-left' }}</v-icon>
+        <v-icon v-if="!isOpen" size="16" color="primary" class="mt-1">mdi-file-tree</v-icon>
+        <span v-if="!isOpen && selectedCount > 0" class="cad-tree-tab-badge">{{ selectedCount }}</span>
+      </button>
+
+      <!-- Main Docked Panel -->
+      <div
+        class="cad-tree-panel d-flex flex-column"
+        @contextmenu.prevent="openWorkspaceContextMenu($event)"
+      >
+        <!-- Left Edge Resize Handle -->
         <div
-          v-if="visibleRows.length === 0"
-          class="text-caption text-medium-emphasis text-center py-4 px-2"
-        >
-          No matching parts found.
+          class="cad-tree-resize-handle"
+          title="Drag to resize panel"
+          @mousedown.prevent="startResize"
+        />
+
+        <!-- Header -->
+        <div class="cad-tree-header d-flex align-center justify-space-between px-2 py-1">
+          <div class="d-flex align-center overflow-hidden">
+            <v-icon size="16" color="primary" class="mr-1 flex-shrink-0">mdi-file-tree</v-icon>
+            <span class="text-caption font-weight-bold text-truncate">Model Tree</span>
+            <v-chip
+              size="x-small"
+              variant="tonal"
+              color="primary"
+              class="ml-1 px-1 font-weight-bold"
+              style="height: 18px; font-size: 10px;"
+            >
+              {{ searchQueryTrimmed ? `${visibleRows.length}/${totalObjectCount}` : totalObjectCount }}
+            </v-chip>
+            <v-chip
+              v-if="selectedCount > 0"
+              size="x-small"
+              variant="flat"
+              color="primary"
+              class="ml-1 px-1 font-weight-bold"
+              style="height: 18px; font-size: 10px;"
+            >
+              {{ selectedCount }} sel.
+            </v-chip>
+          </div>
+
+          <div class="d-flex align-center flex-shrink-0">
+            <v-btn
+              v-if="hasNestedNodes"
+              icon
+              size="x-small"
+              variant="text"
+              density="compact"
+              @click="toggleExpandAll"
+            >
+              <v-icon size="16">{{ allExpanded ? 'mdi-collapse-all-outline' : 'mdi-expand-all-outline' }}</v-icon>
+              <v-tooltip activator="parent" location="bottom">
+                {{ allExpanded ? 'Collapse all' : 'Expand all' }}
+              </v-tooltip>
+            </v-btn>
+
+            <v-btn
+              icon
+              size="x-small"
+              variant="text"
+              density="compact"
+              @click="showAllObjects"
+            >
+              <v-icon size="16">mdi-eye-check-outline</v-icon>
+              <v-tooltip activator="parent" location="bottom">Show all parts</v-tooltip>
+            </v-btn>
+
+            <v-btn
+              v-if="selectedCount > 0"
+              icon
+              size="x-small"
+              variant="text"
+              density="compact"
+              color="warning"
+              @click="clearSelection"
+            >
+              <v-icon size="16">mdi-select-off</v-icon>
+              <v-tooltip activator="parent" location="bottom">Clear selection ({{ selectedCount }})</v-tooltip>
+            </v-btn>
+
+            <v-btn
+              icon
+              size="x-small"
+              variant="text"
+              density="compact"
+              @click="setOpen(false)"
+            >
+              <v-icon size="16">mdi-chevron-right</v-icon>
+              <v-tooltip activator="parent" location="bottom">Slide panel away</v-tooltip>
+            </v-btn>
+          </div>
         </div>
 
-        <div
-          v-for="row in visibleRows"
-          :key="row.uuid"
-          class="cad-tree-row d-flex align-center px-1"
-          :class="{
-            'cad-tree-row--selected': isRowSelected(row.uuid),
-            'cad-tree-row--hidden': !isRowVisible(row.uuid)
-          }"
-          :style="{ paddingLeft: `${4 + row.depth * 14}px` }"
-          :title="`${row.title} (${row.type}) — Click to select, double-click to focus, right-click for actions`"
-          @click="onRowClick($event, row)"
-          @dblclick.stop="onRowDblClick(row)"
-          @contextmenu.prevent.stop="openItemContextMenu($event, row)"
-        >
-          <!-- Expand/Collapse Chevron -->
-          <button
-            v-if="row.hasChildren"
-            type="button"
-            class="cad-tree-icon-btn mr-0"
-            @click.stop="toggleExpand(row.uuid)"
-            :title="isExpanded(row.uuid) ? 'Collapse' : 'Expand'"
-          >
-            <v-icon size="15">
-              {{ isExpanded(row.uuid) ? 'mdi-chevron-down' : 'mdi-chevron-right' }}
-            </v-icon>
-          </button>
-          <span v-else class="cad-tree-chevron-spacer" />
-
-          <!-- Multi-Select Checkbox -->
-          <button
-            type="button"
-            class="cad-tree-icon-btn"
-            :class="{ 'text-primary': isRowSelected(row.uuid) }"
-            :title="isRowSelected(row.uuid) ? 'Deselect' : 'Add to selection'"
-            @click.stop="toggleRowCheckbox(row)"
-          >
-            <v-icon size="15">
-              {{ isRowSelected(row.uuid) ? 'mdi-checkbox-marked' : 'mdi-checkbox-blank-outline' }}
-            </v-icon>
-          </button>
-
-          <!-- Visibility Toggle -->
-          <button
-            type="button"
-            class="cad-tree-icon-btn"
-            :class="isRowVisible(row.uuid) ? '' : 'text-disabled'"
-            :title="isRowVisible(row.uuid) ? 'Hide part (Space)' : 'Show part (Space)'"
-            @click.stop="toggleVisibility(row)"
-          >
-            <v-icon size="15">
-              {{ isRowVisible(row.uuid) ? 'mdi-eye-outline' : 'mdi-eye-off-outline' }}
-            </v-icon>
-          </button>
-
-          <!-- Color Swatch / Type Icon -->
-          <span
-            v-if="row.colorHex && !row.isContainer"
-            class="cad-tree-color-dot flex-shrink-0 mr-1"
-            :style="{ backgroundColor: row.colorHex }"
+        <!-- Search Filter -->
+        <div class="px-2 pb-1 pt-1">
+          <v-text-field
+            v-model="searchQuery"
+            density="compact"
+            variant="outlined"
+            placeholder="Filter parts..."
+            prepend-inner-icon="mdi-magnify"
+            clearable
+            hide-details
+            single-line
+            class="cad-tree-search"
+            @keydown.stop
           />
-          <v-icon
-            v-else
-            size="14"
-            class="mr-1 flex-shrink-0"
-            :color="row.isExternalLink ? 'info' : 'medium-emphasis'"
-          >
-            {{ row.icon }}
-          </v-icon>
+        </div>
 
-          <!-- Label -->
-          <span
-            class="cad-tree-label text-caption text-truncate flex-grow-1"
+        <v-divider />
+
+        <!-- Tree List -->
+        <div
+          class="cad-tree-list flex-grow-1 overflow-y-auto py-1"
+          @contextmenu.prevent.stop="openWorkspaceContextMenu($event)"
+        >
+          <div
+            v-if="visibleRows.length === 0"
+            class="text-caption text-medium-emphasis text-center py-4 px-2"
+          >
+            No matching parts found.
+          </div>
+
+          <div
+            v-for="row in visibleRows"
+            :key="row.uuid"
+            class="cad-tree-row d-flex align-center px-1"
             :class="{
-              'font-weight-bold text-primary': isRowSelected(row.uuid),
-              'text-disabled': !isRowVisible(row.uuid)
+              'cad-tree-row--selected': isRowSelected(row.uuid),
+              'cad-tree-row--hidden': !isRowVisible(row.uuid)
             }"
+            :style="{ paddingLeft: `${4 + row.depth * 14}px` }"
+            :title="`${row.title} (${row.type}) — Click to select, double-click to focus, right-click for actions`"
+            @click="onRowClick($event, row)"
+            @dblclick.stop="onRowDblClick(row)"
+            @contextmenu.prevent.stop="openItemContextMenu($event, row)"
           >
-            {{ row.title }}
-          </span>
+            <!-- Expand/Collapse Chevron -->
+            <button
+              v-if="row.hasChildren"
+              type="button"
+              class="cad-tree-icon-btn mr-0"
+              @click.stop="toggleExpand(row.uuid)"
+              :title="isExpanded(row.uuid) ? 'Collapse' : 'Expand'"
+            >
+              <v-icon size="15">
+                {{ isExpanded(row.uuid) ? 'mdi-chevron-down' : 'mdi-chevron-right' }}
+              </v-icon>
+            </button>
+            <span v-else class="cad-tree-chevron-spacer" />
 
-          <!-- External Linked File Info Button -->
-          <button
-            v-if="row.isExternalLink"
-            type="button"
-            class="cad-tree-icon-btn text-info"
-            title="Open linked source file info"
-            @click.stop="openAssemblyObjectInfoDialog(row.realName)"
-          >
-            <v-icon size="14">mdi-open-in-new</v-icon>
-          </button>
+            <!-- Multi-Select Checkbox -->
+            <button
+              type="button"
+              class="cad-tree-icon-btn"
+              :class="{ 'text-primary': isRowSelected(row.uuid) }"
+              :title="isRowSelected(row.uuid) ? 'Deselect' : 'Add to selection'"
+              @click.stop="toggleRowCheckbox(row)"
+            >
+              <v-icon size="15">
+                {{ isRowSelected(row.uuid) ? 'mdi-checkbox-marked' : 'mdi-checkbox-blank-outline' }}
+              </v-icon>
+            </button>
 
-          <!-- Row Actions Menu Trigger (matches right-click) -->
-          <button
-            type="button"
-            class="cad-tree-icon-btn cad-tree-more-btn"
-            title="Part actions (Right-click)"
-            @click.stop="openItemContextMenu($event, row)"
-          >
-            <v-icon size="14">mdi-dots-vertical</v-icon>
-          </button>
+            <!-- Visibility Toggle -->
+            <button
+              type="button"
+              class="cad-tree-icon-btn"
+              :class="isRowVisible(row.uuid) ? '' : 'text-disabled'"
+              :title="isRowVisible(row.uuid) ? 'Hide part (Space)' : 'Show part (Space)'"
+              @click.stop="toggleVisibility(row)"
+            >
+              <v-icon size="15">
+                {{ isRowVisible(row.uuid) ? 'mdi-eye-outline' : 'mdi-eye-off-outline' }}
+              </v-icon>
+            </button>
+
+            <!-- Color Swatch / Type Icon -->
+            <span
+              v-if="row.colorHex && !row.isContainer"
+              class="cad-tree-color-dot flex-shrink-0 mr-1"
+              :style="{ backgroundColor: row.colorHex }"
+            />
+            <v-icon
+              v-else
+              size="14"
+              class="mr-1 flex-shrink-0"
+              :color="row.isExternalLink ? 'info' : 'medium-emphasis'"
+            >
+              {{ row.icon }}
+            </v-icon>
+
+            <!-- Label -->
+            <span
+              class="cad-tree-label text-caption text-truncate flex-grow-1"
+              :class="{
+                'font-weight-bold text-primary': isRowSelected(row.uuid),
+                'text-disabled': !isRowVisible(row.uuid)
+              }"
+            >
+              {{ row.title }}
+            </span>
+
+            <!-- External Linked File Info Button -->
+            <button
+              v-if="row.isExternalLink"
+              type="button"
+              class="cad-tree-icon-btn text-info"
+              title="Open linked source file info"
+              @click.stop="openAssemblyObjectInfoDialog(row.realName)"
+            >
+              <v-icon size="14">mdi-open-in-new</v-icon>
+            </button>
+
+            <!-- Row Actions Menu Trigger (matches right-click) -->
+            <button
+              type="button"
+              class="cad-tree-icon-btn cad-tree-more-btn"
+              title="Part actions (Right-click)"
+              @click.stop="openItemContextMenu($event, row)"
+            >
+              <v-icon size="14">mdi-dots-vertical</v-icon>
+            </button>
+          </div>
+        </div>
+
+        <!-- Subtle Hint Footer -->
+        <v-divider />
+        <div class="cad-tree-footer px-2 py-1 d-flex align-center justify-space-between text-medium-emphasis">
+          <span>Right-click: actions &amp; export</span>
+          <span>2× click: focus</span>
         </div>
       </div>
-
-      <!-- Subtle Hint Footer -->
-      <v-divider />
-      <div class="cad-tree-footer px-2 py-1 d-flex align-center justify-space-between text-medium-emphasis">
-        <span>Right-click: actions &amp; export</span>
-        <span>2× click: focus</span>
-      </div>
-    </v-card>
+    </div>
   </div>
   <AssemblyObjectInfoDialog ref="assemblyObjectInfoDialog" />
 </template>
@@ -265,13 +272,17 @@ import AssemblyObjectInfoDialog from '@/components/AssemblyObjectInfoDialog.vue'
 
 export default {
   name: "ObjectsListView",
-  emits: ['selectGivenObject'],
+  emits: ['selectGivenObject', 'update:modelValue'],
   components: { AssemblyObjectInfoDialog },
   props: {
     model: {
       type: Object,
       required: false,
-    }
+    },
+    modelValue: {
+      type: Boolean,
+      default: true,
+    },
   },
   data: () => ({
     viewer: null,
@@ -279,10 +290,18 @@ export default {
     visibilityMap: {},
     visibilityVersion: 0,
     searchQuery: '',
-    isCollapsed: false,
+    internalOpen: true,
     expandedUuids: [],
+    panelWidth: 300,
+    isResizing: false,
   }),
   watch: {
+    modelValue: {
+      immediate: true,
+      handler(val) {
+        this.internalOpen = val;
+      },
+    },
     viewer: {
       immediate: true,
       handler(newViewer) {
@@ -334,6 +353,9 @@ export default {
     }
   },
   computed: {
+    isOpen() {
+      return this.internalOpen;
+    },
     model3d: vm => (vm.viewer ? vm.viewer.model : null),
     linkedObjects: vm => (vm.viewer ? vm.viewer.importer?.activeImporter?.document?.LinkedFiles?.() || {} : {}),
     searchQueryTrimmed() {
@@ -447,25 +469,22 @@ export default {
         let anyMatched = false;
         for (const node of nodes) {
           const selfMatch = matchesQuery(node);
-          const childRows = [];
-          const collectChildren = (children) => {
-            let childHit = false;
-            for (const c of children) {
-              const cSelf = matchesQuery(c);
-              const subHit = c.children.length ? collectChildren(c.children) : false;
-              if (cSelf || subHit) {
-                childHit = true;
+          const hasMatchingDescendant = (() => {
+            const check = (children) => {
+              for (const c of children) {
+                if (matchesQuery(c)) return true;
+                if (c.children.length && check(c.children)) return true;
               }
-            }
-            return childHit;
-          };
-          const hasMatchingDescendant = node.children.length ? collectChildren(node.children) : false;
+              return false;
+            };
+            return node.children.length ? check(node.children) : false;
+          })();
+
           if (selfMatch || hasMatchingDescendant) {
             anyMatched = true;
             rows.push(node);
             if (node.children.length) {
               if (selfMatch && !hasMatchingDescendant) {
-                // If container itself matches, show its children when expanded
                 if (exp.has(node.uuid)) {
                   const pushAll = (list) => {
                     for (const item of list) {
@@ -480,7 +499,6 @@ export default {
               }
             }
           }
-          void childRows;
         }
         return anyMatched;
       };
@@ -489,6 +507,31 @@ export default {
     },
   },
   methods: {
+    setOpen(val) {
+      this.internalOpen = !!val;
+      this.$emit('update:modelValue', this.internalOpen);
+    },
+    toggleOpen() {
+      this.setOpen(!this.internalOpen);
+    },
+    startResize(e) {
+      const startX = e.clientX;
+      const startWidth = this.panelWidth;
+      this.isResizing = true;
+      document.body.style.userSelect = 'none';
+      const onMove = (ev) => {
+        const delta = startX - ev.clientX;
+        this.panelWidth = Math.min(520, Math.max(230, startWidth + delta));
+      };
+      const onUp = () => {
+        this.isResizing = false;
+        document.body.style.userSelect = '';
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+      };
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+    },
     setViewer(viewer) {
       this.viewer = viewer;
     },
@@ -510,7 +553,6 @@ export default {
       this.selectedObjsUuid = this.viewer.selectedObjs.map(o => o.uuid);
     },
     expandRootContainers() {
-      // Auto-expand top-level containers if there are few roots so parts are immediately reachable
       if (this.treeNodes.length > 0 && this.treeNodes.length <= 6) {
         const toExpand = this.treeNodes.filter(n => n.hasChildren).map(n => n.uuid);
         this.expandedUuids = Array.from(new Set([...this.expandedUuids, ...toExpand]));
@@ -612,7 +654,6 @@ export default {
       });
     },
     selectListItem() {
-      // Called by parent views on @object:clicked; sync directly from viewer state
       this.syncSelection();
     },
     clearSelection() {
@@ -652,33 +693,108 @@ export default {
 </script>
 
 <style scoped>
-.cad-tree-wrapper {
+.cad-tree-dock {
   position: fixed;
-  top: 72px;
-  left: 12px;
-  z-index: 11;
+  top: calc(var(--v-layout-top, 0px) + 16px);
+  bottom: calc(var(--v-layout-bottom, 0px) + 16px);
+  right: calc(var(--v-layout-right, 56px) + 8px);
+  z-index: 1002;
+  pointer-events: none;
+  overflow: visible;
+  clip-path: inset(-12px 0px -12px -44px);
   user-select: none;
   -webkit-user-select: none;
 }
 
-.cad-tree-toggle-pill {
-  backdrop-filter: blur(12px);
-  background-color: rgba(var(--v-theme-surface), 0.92) !important;
-  color: rgb(var(--v-theme-on-surface)) !important;
-  border: 1px solid rgba(var(--v-theme-on-surface), 0.14);
+.cad-tree-slider {
+  position: relative;
+  height: 100%;
+  transition: transform 0.22s cubic-bezier(0.4, 0, 0.2, 1);
+  pointer-events: none;
 }
 
-.cad-tree-card {
-  width: 288px;
-  max-height: calc(100vh - 165px);
-  backdrop-filter: blur(14px);
-  background-color: rgba(var(--v-theme-surface), 0.90) !important;
+.cad-tree-slider--resizing {
+  transition: none !important;
+}
+
+.cad-tree-pull-tab {
+  position: absolute;
+  top: 16px;
+  left: -30px;
+  width: 30px;
+  min-height: 44px;
+  padding: 6px 2px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid rgba(var(--v-theme-on-surface), 0.14);
+  border-right: none;
+  border-radius: 8px 0 0 8px;
+  background-color: rgba(var(--v-theme-surface), 0.95);
   color: rgb(var(--v-theme-on-surface));
-  border: 1px solid rgba(var(--v-theme-on-surface), 0.12);
+  box-shadow: -3px 2px 10px rgba(0, 0, 0, 0.18);
+  cursor: pointer;
+  pointer-events: auto;
+  transition: background-color 0.15s ease;
+}
+
+.cad-tree-pull-tab:hover {
+  background-color: rgb(var(--v-theme-surface));
+}
+
+.cad-tree-tab-badge {
+  margin-top: 3px;
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1;
+  padding: 2px 4px;
+  border-radius: 8px;
+  background-color: rgb(var(--v-theme-primary));
+  color: rgb(var(--v-theme-on-primary));
+}
+
+.cad-tree-panel {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  pointer-events: auto;
+  backdrop-filter: blur(14px);
+  background-color: rgba(var(--v-theme-surface), 0.95);
+  color: rgb(var(--v-theme-on-surface));
+  border: 1px solid rgba(var(--v-theme-on-surface), 0.14);
+  border-radius: 10px 0 0 10px;
+  box-shadow: -6px 0 22px rgba(0, 0, 0, 0.2);
+  overflow: hidden;
+}
+
+.cad-tree-resize-handle {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 6px;
+  cursor: ew-resize;
+  z-index: 5;
+}
+
+.cad-tree-resize-handle::after {
+  content: '';
+  position: absolute;
+  left: 1px;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: transparent;
+  transition: background 0.15s;
+}
+
+.cad-tree-resize-handle:hover::after {
+  background: rgba(var(--v-theme-primary), 0.5);
 }
 
 .cad-tree-header {
-  min-height: 36px;
+  min-height: 38px;
 }
 
 .cad-tree-search :deep(.v-field) {
