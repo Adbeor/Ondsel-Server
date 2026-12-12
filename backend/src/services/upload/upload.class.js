@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import fs from 'fs'
+import os from 'os'
 import path from 'path'
 import AWS from 'aws-sdk'
 import Store from 's3-blob-store'
@@ -198,11 +199,37 @@ class UploadService {
     }
 
     if (this.useS3) {
+      if (!data.uri && data._tempFilePath) {
+        const buf = await fs.promises.readFile(data._tempFilePath);
+        data.uri = dauria.getBase64DataURI(buf, data._mimetype || 'application/octet-stream');
+        await fs.promises.unlink(data._tempFilePath).catch(() => {});
+        delete data._tempFilePath;
+        delete data._mimetype;
+      }
       return await this.blobService.create(data, params);
     } else {
       const filePath = this.getLocalFilePath(data.id);
+      if (data._tempFilePath) {
+        try {
+          const stat = await fs.promises.stat(data._tempFilePath);
+          try {
+            await fs.promises.rename(data._tempFilePath, filePath);
+          } catch (err) {
+            if (err && err.code === 'EXDEV') {
+              await fs.promises.copyFile(data._tempFilePath, filePath);
+              await fs.promises.unlink(data._tempFilePath).catch(() => {});
+            } else {
+              throw err;
+            }
+          }
+          return { id: data.id, size: stat.size };
+        } catch (err) {
+          await fs.promises.unlink(data._tempFilePath).catch(() => {});
+          throw err;
+        }
+      }
       const buffer = dauria.parseDataURI(data.uri).buffer;
-      fs.writeFileSync(filePath, buffer);
+      await fs.promises.writeFile(filePath, buffer);
       return { id: data.id, size: buffer.length };
     }
   }
@@ -323,4 +350,21 @@ export const getUploadService = function(app){
 }
 
 
-export const multipartMiddleware = multer();
+const tempUploadDir = path.join(os.tmpdir(), 'lens-uploads');
+fs.mkdirSync(tempUploadDir, { recursive: true });
+
+export const multipartMiddleware = multer({
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => {
+      fs.mkdirSync(tempUploadDir, { recursive: true });
+      cb(null, tempUploadDir);
+    },
+    filename: (_req, file, cb) => {
+      const safeExt = path.extname(file.originalname || '').slice(0, 16);
+      cb(null, `${Date.now()}-${crypto.randomBytes(8).toString('hex')}${safeExt}`);
+    }
+  }),
+  limits: {
+    fileSize: 2 * 1024 * 1024 * 1024, // 2 GB max upload size
+  },
+});

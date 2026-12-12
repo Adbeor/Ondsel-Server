@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import fs from 'fs';
 import dauria from 'dauria';
 import { authenticate } from '@feathersjs/authentication';
 import { iff } from 'feathers-hooks-common';
@@ -131,14 +132,20 @@ export const upload = (app) => {
         function(context) {
           if (!context.data.uri && context.params.file){
             const file = context.params.file;
-            const uri = dauria.getBase64DataURI(file.buffer, file.mimetype);
-            if (context.data.id) {
+            const targetId = context.data.id || file.originalname;
+            if (file.path) {
+              // Stream directly from disk without base64/RAM overhead (handles multi-hundred MB CAD files)
+              context.data = {
+                id: targetId,
+                _tempFilePath: file.path,
+                _mimetype: file.mimetype,
+              };
+            } else if (file.buffer) {
+              const uri = dauria.getBase64DataURI(file.buffer, file.mimetype);
               context.data = {
                 uri: uri,
-                id: context.data.id
-              }
-            } else {
-              context.data = {uri: uri, id: context.params.file.originalname};
+                id: targetId,
+              };
             }
           }
         },
@@ -150,7 +157,14 @@ export const upload = (app) => {
       all: []
     },
     error: {
-      all: []
+      all: [
+        async function cleanupTempUploadOnError(context) {
+          const tmpPath = context.params?.file?.path || context.data?._tempFilePath;
+          if (tmpPath) {
+            await fs.promises.unlink(tmpPath).catch(() => {});
+          }
+        }
+      ]
     }
   })
 }

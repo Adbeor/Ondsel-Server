@@ -48,6 +48,11 @@ class FreeCadObject
 
     IsContainerObject ()
     {
+        // PartDesign::Body is a single solid part whose final BRep lives on the Body itself,
+        // never an assembly container of independent sub-parts.
+        if (this.type === 'PartDesign::Body') {
+            return false;
+        }
         const containerTypes = [
             'Assembly::AssemblyObject',
             'Assembly::JointGroup',
@@ -274,10 +279,15 @@ class FreeCadDocument
                 if (!this.HasFile(fileName)) {
                   fileName = `ondsel_${name}.brp` // backward compatibility for old files
                 }
-                // Hack for ObjectList view to avoid showing Origin and Plane object. For new files we already fixed on
-                // FC_Worker side, this is for already generated files.
-                if (excludedObjects.includes(type)) {
-                  continue
+                // Hack for ObjectList view to avoid showing Origin, Plane, Datum and internal PartDesign modeling steps.
+                if (
+                  excludedObjects.includes(type) ||
+                  type === 'App::Point' ||
+                  type.startsWith('Sketcher::') ||
+                  type.startsWith('Part::Datum') ||
+                  (type.startsWith('PartDesign::') && type !== 'PartDesign::Body')
+                ) {
+                  continue;
                 }
                 if (!(this.IsSupportedType (type, name) || this.HasFile(fileName))) {
                     continue;
@@ -320,7 +330,7 @@ class FreeCadDocument
                       object.isVisible = (isVisibleString === 'true');
                     } else if (propertyType === 'App::PropertyLinkList' && ['Group', 'Links', 'ElementList'].includes(propertyName)) {
                       const linkElements = propertyElement.getElementsByTagName ('Link');
-                      if (linkElements.length > 0 || object.IsContainerObject()) {
+                      if (object.type !== 'PartDesign::Body' && (linkElements.length > 0 || object.IsContainerObject())) {
                         object.isGroupContainer = true;
                         for (let linkElement of linkElements) {
                           let linkElementName = linkElement.getAttribute('value');
@@ -422,28 +432,15 @@ class FreeCadDocument
             return false;
         }
 
-        let viewProviderElements = documentXml.getElementsByTagName ('ViewProvider');
-        for (let viewProviderElement of viewProviderElements) {
-            let name = viewProviderElement.getAttribute ('name');
-            if (!this.objectData.has (name)) {
-                continue;
-            }
-
-            let object = this.objectData.get (name);
+        const parseAppearanceFromVp = (viewProviderElement, target) => {
             let propertyElements = viewProviderElement.getElementsByTagName ('Property');
             for (let propertyElement of propertyElements) {
                 let propertyName = propertyElement.getAttribute ('name');
-                if (propertyName === 'Visibility') {
-                    let isVisibleString = this.GetFirstChildValue (propertyElement, 'Bool', 'value');
-                    object.isVisible = (isVisibleString === 'true');
-                } else if (propertyName === 'OverrideMaterial') {
-                    let overrideString = this.GetFirstChildValue (propertyElement, 'Bool', 'value');
-                    object.overrideMaterial = (overrideString === 'true');
-                } else if (propertyName === 'ShapeColor') {
+                if (propertyName === 'ShapeColor') {
                     let colorString = this.GetFirstChildValue (propertyElement, 'PropertyColor', 'value');
                     if (colorString) {
                         let colorInt = parseInt (colorString, 10);
-                        object.shapeColor = new THREE.Color(...intToRgba(colorInt));
+                        target.shapeColor = new THREE.Color(...intToRgba(colorInt));
                     }
                 } else if (propertyName === 'Transparency') {
                     let transVal = this.GetFirstChildValue (propertyElement, 'Integer', 'value');
@@ -456,7 +453,7 @@ class FreeCadDocument
                     if (transVal !== null) {
                         const transPercent = parseFloat (transVal);
                         if (!isNaN (transPercent) && transPercent > 0) {
-                            object.transparency = Math.max (0, Math.min (1, transPercent / 100.0));
+                            target.transparency = Math.max (0, Math.min (1, transPercent / 100.0));
                         }
                     }
                 } else if (propertyName === 'ShapeAppearance') {
@@ -465,12 +462,12 @@ class FreeCadDocument
                     if (shapeAppearanceBuffer) {
                         const materialList = readShapeAppearance (shapeAppearanceBuffer);
                         if (materialList.length > 0) {
-                            object.materialList = materialList;
+                            target.materialList = materialList;
                             if (materialList[0].diffuseRgb) {
-                                object.shapeAppearanceColor = new THREE.Color (...materialList[0].diffuseRgb);
+                                target.shapeAppearanceColor = new THREE.Color (...materialList[0].diffuseRgb);
                             }
-                            if (materialList[0].transparency > 0 && object.transparency === 0) {
-                                object.transparency = materialList[0].transparency;
+                            if (materialList[0].transparency > 0 && target.transparency === 0) {
+                                target.transparency = materialList[0].transparency;
                             }
                         }
                     }
@@ -478,15 +475,81 @@ class FreeCadDocument
                     let colorString = this.GetFirstChildValue (propertyElement, 'PropertyMaterial', 'diffuseColor');
                     if (colorString) {
                         const colorInt = parseInt (colorString, 10);
-                        object.shapeMaterialColor = new THREE.Color (...intToRgba (colorInt));
+                        target.shapeMaterialColor = new THREE.Color (...intToRgba (colorInt));
                     }
                     let transString = this.GetFirstChildValue (propertyElement, 'PropertyMaterial', 'transparency');
-                    if (transString && object.transparency === 0) {
+                    if (transString && target.transparency === 0) {
                         const transVal = parseFloat (transString);
                         if (!isNaN (transVal) && transVal > 0) {
-                            object.transparency = Math.max (0, Math.min (1, transVal));
+                            target.transparency = Math.max (0, Math.min (1, transVal));
                         }
                     }
+                }
+            }
+        };
+
+        let viewProviderElements = documentXml.getElementsByTagName ('ViewProvider');
+        const vpByName = new Map();
+        for (let vp of viewProviderElements) {
+            const vpName = vp.getAttribute('name');
+            if (vpName) vpByName.set(vpName, vp);
+        }
+
+        for (let viewProviderElement of viewProviderElements) {
+            let name = viewProviderElement.getAttribute ('name');
+            if (!this.objectData.has (name)) {
+                continue;
+            }
+
+            let object = this.objectData.get (name);
+            let displayModeBody = 0; // 0 = 'Through' (renders Tip feature appearance), 1 = 'Tip' (renders Body appearance)
+            let propertyElements = viewProviderElement.getElementsByTagName ('Property');
+            for (let propertyElement of propertyElements) {
+                let propertyName = propertyElement.getAttribute ('name');
+                if (propertyName === 'Visibility') {
+                    let isVisibleString = this.GetFirstChildValue (propertyElement, 'Bool', 'value');
+                    object.isVisible = (isVisibleString === 'true');
+                } else if (propertyName === 'OverrideMaterial') {
+                    let overrideString = this.GetFirstChildValue (propertyElement, 'Bool', 'value');
+                    object.overrideMaterial = (overrideString === 'true');
+                } else if (propertyName === 'DisplayModeBody') {
+                    let modeVal = this.GetFirstChildValue (propertyElement, 'Integer', 'value');
+                    if (modeVal !== null) {
+                        const parsed = parseInt (modeVal, 10);
+                        if (!isNaN (parsed)) displayModeBody = parsed;
+                    }
+                }
+            }
+
+            // Parse object's own appearance first
+            parseAppearanceFromVp(viewProviderElement, object);
+
+            // In FreeCAD PartDesign, when DisplayModeBody == 'Through' (0), the 3D view renders
+            // the Tip feature's ViewProvider (e.g., Pad/Pocket/Groove/Mirrored), where FreeCAD stores
+            // feature/per-face colors while Body keeps the default grey.
+            if (object.type === 'PartDesign::Body' && displayModeBody === 0 && object.tipName && vpByName.has(object.tipName)) {
+                const tipAppearance = {
+                    shapeColor: null,
+                    shapeAppearanceColor: null,
+                    shapeMaterialColor: null,
+                    materialList: null,
+                    transparency: 0
+                };
+                parseAppearanceFromVp(vpByName.get(object.tipName), tipAppearance);
+                if (tipAppearance.materialList && tipAppearance.materialList.length > 0) {
+                    object.materialList = tipAppearance.materialList;
+                }
+                if (tipAppearance.shapeAppearanceColor) {
+                    object.shapeAppearanceColor = tipAppearance.shapeAppearanceColor;
+                }
+                if (tipAppearance.shapeColor) {
+                    object.shapeColor = tipAppearance.shapeColor;
+                }
+                if (tipAppearance.shapeMaterialColor) {
+                    object.shapeMaterialColor = tipAppearance.shapeMaterialColor;
+                }
+                if (tipAppearance.transparency > 0) {
+                    object.transparency = tipAppearance.transparency;
                 }
             }
 

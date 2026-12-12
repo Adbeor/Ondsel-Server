@@ -107,6 +107,8 @@ export default {
         paramName: 'file',
         parallelUploads: 1,
         maxFiles: 1,
+        maxFilesize: 2048, // 2 GB limit for large CAD assemblies
+        timeout: 0, // Disable Dropzone's 30s default timeout for large uploads
         acceptedFiles: vm.acceptedFiles,
         headers: {
           Authorization: vm.accessToken,

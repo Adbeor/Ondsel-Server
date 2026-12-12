@@ -28,13 +28,31 @@ SPDX-License-Identifier: AGPL-3.0-or-later
                   </div>
                 </v-row>
                 <v-row>
-                  <v-progress-linear indeterminate v-if="file.status.uploadInProgress"></v-progress-linear>
-                  <v-progress-linear model-value="100" v-else></v-progress-linear>
+                  <v-progress-linear
+                    v-if="file.status.uploadInProgress"
+                    :model-value="file.status.progress || 0"
+                    :indeterminate="!file.status.progress"
+                    color="primary"
+                  ></v-progress-linear>
+                  <v-progress-linear
+                    v-else-if="file.status.error || file.status.fileObjError"
+                    model-value="100"
+                    color="error"
+                  ></v-progress-linear>
+                  <v-progress-linear
+                    v-else
+                    model-value="100"
+                    color="success"
+                  ></v-progress-linear>
                 </v-row>
                 <v-row>
-                  <div class="text-caption" v-if="file.status.uploadInProgress">File uploading...</div>
-                  <div class="text-caption" v-else-if="file.status.fileObjError">Internal Server Error</div>
-                  <div class="text-caption" v-else>File successfully uploaded</div>
+                  <div class="text-caption" v-if="file.status.uploadInProgress">
+                    File uploading... {{ file.status.progress ? `${Math.round(file.status.progress)}%` : '' }}
+                  </div>
+                  <div class="text-caption text-red" v-else-if="file.status.error || file.status.fileObjError">
+                    Upload failed: {{ typeof (file.status.error || file.status.fileObjError) === 'string' ? (file.status.error || file.status.fileObjError) : ((file.status.error || file.status.fileObjError).message || 'Internal Server Error') }}
+                  </div>
+                  <div class="text-caption text-green" v-else>File successfully uploaded</div>
                 </v-row>
               </v-container>
             </v-card-item>
@@ -136,6 +154,8 @@ export default {
         url: `${h}upload`,
         paramName: 'file',
         parallelUploads: 5,
+        maxFilesize: 2048, // 2 GB limit for large CAD assemblies
+        timeout: 0, // Disable Dropzone's 30s default timeout for large uploads
         headers: {
           Authorization: vm.accessToken,
         },
@@ -144,6 +164,7 @@ export default {
         renameFile: file => `${uuidv4()}.${file.name.split('.').pop()}`,
         init() {
           this.on("addedfile", async file => {
+            vm.errorMsg = '';
             const fileObj = new File({
               directory: {
                 _id: vm.directory._id,
@@ -162,8 +183,20 @@ export default {
               file: fileObj,
               status: {
                 uploadInProgress: true,
+                progress: 0,
               }
             });
+          });
+          this.on('uploadprogress', (file, progress) => {
+            if (!file.fileObj) return;
+            const index = vm.files.findIndex(f => f.file.__id === file.fileObj.__id);
+            if (index > -1) {
+              vm.files[index].status = {
+                ...vm.files[index].status,
+                uploadInProgress: true,
+                progress: progress,
+              };
+            }
           });
           this.on('success', async file => {
             const index = vm.files.findIndex(f => f.file.__id === file.fileObj.__id);
@@ -197,14 +230,16 @@ export default {
           // eslint-disable-next-line no-unused-vars
           this.on('error', (file, message) => {
             let error = message;
-            if (!file.accepted) {
+            if (!file.accepted && !message) {
               error = 'InvalidFileType';
             }
-            const index = vm.files.findIndex(f => f.file.__id === file.fileObj.__id);
+            const errText = typeof error === 'string' ? error : (error?.message || 'Upload failed');
+            vm.errorMsg = errText;
+            const index = file.fileObj ? vm.files.findIndex(f => f.file.__id === file.fileObj.__id) : -1;
             if (index > -1) {
               vm.files[index].status = {
                 uploadInProgress: false,
-                error: error
+                error: errText
               };
             }
           })

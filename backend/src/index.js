@@ -10,6 +10,12 @@ const host = app.get('host')
 
 process.on('unhandledRejection', (reason, p) => logger.error('Unhandled Rejection at: Promise ', p, reason))
 
-app.listen(port).then(() => {
+app.listen(port).then((server) => {
+  if (server) {
+    // Allow large CAD uploads over slower connections without Node cutting off after 5 min
+    server.requestTimeout = 30 * 60 * 1000
+    server.headersTimeout = 60 * 1000
+    server.keepAliveTimeout = 65 * 1000
+  }
   logger.info(`Feathers app listening on http://${host}:${port}`)
 })
