@@ -129,8 +129,8 @@ SPDX-License-Identifier: AGPL-3.0-or-later
       >Open model in {{ siteConfig?.desktopApp?.name }} desktop app</v-tooltip>
     </v-btn>
   </v-navigation-drawer>
-  <ModelViewer ref="modelViewer" :full-screen="isWindowLoadedInIframe" @model:loaded="modelLoaded" @object:clicked="objectClicked" @section:changed="val => isSectionActive = val" @measure:changed="val => isMeasureActive = val"/>
-  <ObjectsListView v-if="!isWindowLoadedInIframe" ref="objectListView" @select-given-object="objectSelected" />
+  <ModelViewer ref="modelViewer" :full-screen="isWindowLoadedInIframe" @model:loaded="modelLoaded" @object:clicked="objectClicked" @section:changed="val => isSectionActive = val" @measure:changed="val => isMeasureActive = val" @export:requested="openExportModelDialog"/>
+  <ObjectsListView v-if="!isWindowLoadedInIframe" ref="objectListView" :model="model" @select-given-object="objectSelected" />
   <div class="text-center">
     <v-dialog
       v-model="dialog"
@@ -418,7 +418,9 @@ export default {
       this.$refs.attributeViewer.$data.dialog = true;
     },
     openExportModelDialog() {
-      this.$refs.exportModelDialog.$data.dialog = true;
+      if (this.$refs.exportModelDialog) {
+        this.$refs.exportModelDialog.$data.dialog = true;
+      }
     },
     async updateModel() {
       this.isReloadingOBJ = true;

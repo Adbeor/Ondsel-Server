@@ -1028,8 +1028,15 @@ SPDX-License-Identifier: AGPL-3.0-or-later
             <!-- Isolate / Exit isolate -->
             <v-list-item
               :prepend-icon="contextMenu.isIsolated ? 'mdi-eye-off-outline' : 'mdi-select-compare'"
-              :title="contextMenu.isIsolated ? 'Exit isolate' : (viewer && viewer.selectedObjs && viewer.selectedObjs.length > 1 ? 'Isolate selected (' + viewer.selectedObjs.length + ')' : 'Isolate part')"
+              :title="contextMenu.isIsolated ? 'Exit isolate' : (contextMenu.selectedCount > 1 ? 'Isolate selected (' + contextMenu.selectedCount + ')' : 'Isolate part')"
               @click="contextMenu.isIsolated ? restoreIsolation() : isolatePart(contextMenu.modelObject)"
+            />
+
+            <!-- Export this part / selected -->
+            <v-list-item
+              prepend-icon="mdi-file-export-outline"
+              :title="contextMenu.selectedCount > 1 ? 'Export selected (' + contextMenu.selectedCount + ')' : 'Export this part'"
+              @click="exportPart(contextMenu.modelObject)"
             />
 
             <!-- Hide / Show -->
@@ -1319,7 +1326,7 @@ export default {
       default: false,
     },
   },
-  emits: ['model:loaded', 'object:clicked', 'section:changed', 'measure:changed'],
+  emits: ['model:loaded', 'object:clicked', 'section:changed', 'measure:changed', 'export:requested'],
   data: () => ({
     obj: null,
     objUrl: '',
@@ -1364,6 +1371,7 @@ export default {
       colorHex: '#00e5ff',
       isVisible: true,
       isIsolated: false,
+      selectedCount: 0,
       currentOpacity: 1.0,
       hasIsolatedActive: false,
     },
@@ -2049,10 +2057,12 @@ export default {
           (this.viewer.isolatedObject && this.viewer.isolatedObject.uuid === modelObject.uuid) ||
           (this.viewer.isolatedObjects && this.viewer.isolatedObjects.has(modelObject.uuid))
         ) : false;
+        this.contextMenu.selectedCount = this.viewer && this.viewer.selectedObjs ? this.viewer.selectedObjs.length : 1;
         this.contextMenu.currentOpacity = modelObject.opacityLevel !== undefined ? modelObject.opacityLevel : 1.0;
       } else {
         this.contextMenu.targetName = '';
         this.contextMenu.targetType = '';
+        this.contextMenu.selectedCount = 0;
       }
 
       this.contextMenu.show = true;
@@ -2141,6 +2151,17 @@ export default {
       this.selectedPartProps = props;
       this.partPropertiesDialog = true;
       this.contextMenu.show = false;
+    },
+
+    exportPart(modelObject) {
+      if (!this.viewer || !modelObject) return;
+      const alreadySelected = this.viewer.selectedObjs && this.viewer.selectedObjs.some(o => o.uuid === modelObject.uuid);
+      if (!alreadySelected) {
+        this.viewer.clearSelection(false);
+        this.viewer.selectGivenObject(modelObject, false);
+      }
+      this.contextMenu.show = false;
+      this.$emit('export:requested', modelObject);
     },
 
     copyPartName(modelObject) {

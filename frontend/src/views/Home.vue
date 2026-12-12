@@ -85,7 +85,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
       >Open model in {{ siteConfig?.desktopApp?.name }} desktop app</v-tooltip>
     </v-btn> -->
   </v-navigation-drawer>
-  <ModelViewer ref="modelViewer" @model:loaded="modelLoaded" @object:clicked="objectClicked" @section:changed="val => isSectionActive = val" @measure:changed="val => isMeasureActive = val"/>
+  <ModelViewer ref="modelViewer" @model:loaded="modelLoaded" @object:clicked="objectClicked" @section:changed="val => isSectionActive = val" @measure:changed="val => isMeasureActive = val" @export:requested="openExportModelDialog"/>
   <ObjectsListView ref="objectListView" :model="model" @select-given-object="objectSelected" />
   <div class="text-center">
     <v-dialog
@@ -491,7 +491,9 @@ export default {
       this.$refs.attributeViewer.$data.dialog = true;
     },
     openExportModelDialog() {
-      this.$refs.exportModelDialog.$data.dialog = true;
+      if (this.$refs.exportModelDialog) {
+        this.$refs.exportModelDialog.$data.dialog = true;
+      }
     },
     template() {
       return `<div class="dz-preview dz-file-preview" style="display: none;">

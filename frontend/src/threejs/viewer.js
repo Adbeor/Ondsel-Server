@@ -1722,6 +1722,7 @@ export class Viewer {
     if (triggerObjectClickEvent && this.onModelClickCallback) {
       this.onModelClickCallback(modelObject3d);
     }
+    this.notifySelectionChange();
   }
 
   clearSelection(triggerCallback = true) {
@@ -1733,6 +1734,30 @@ export class Viewer {
     }
     this.selectedObjs = [];
     this.lastSelectedObject = null;
+    this.notifySelectionChange();
+  }
+
+  notifySelectionChange() {
+    if (this._selectionCallbacks) {
+      const snapshot = [...this.selectedObjs];
+      this._selectionCallbacks.forEach(cb => {
+        try {
+          cb(snapshot);
+        } catch (e) {
+          console.error('[Viewer] Selection callback error:', e);
+        }
+      });
+    }
+  }
+
+  onSelectionChange(callback) {
+    if (!this._selectionCallbacks) {
+      this._selectionCallbacks = [];
+    }
+    this._selectionCallbacks.push(callback);
+    return () => {
+      this._selectionCallbacks = this._selectionCallbacks.filter(cb => cb !== callback);
+    };
   }
 
   getSelectedObjects() {

@@ -155,6 +155,7 @@ export default {
     format: null,
     isExportInProgress: false,
     exportScope: 'all',
+    selectionRefreshTick: 0,
   }),
   computed: {
     ...mapState('auth', ['accessToken', 'user']),
@@ -167,8 +168,9 @@ export default {
       return vm.model;
     },
     selectedModelObjects() {
+      void this.selectionRefreshTick;
       if (!this.viewer || !this.viewer.selectedObjs) return [];
-      return this.viewer.selectedObjs;
+      return [...this.viewer.selectedObjs];
     },
     selectedCount() {
       return this.selectedModelObjects.length;
@@ -266,6 +268,7 @@ export default {
   },
   methods: {
     syncSelectionScope() {
+      this.selectionRefreshTick++;
       if (this.selectedCount > 0) {
         this.exportScope = 'selected';
         if (this.format === this.exportDefaultModelLabel() || !this.format) {
