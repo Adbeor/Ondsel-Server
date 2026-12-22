@@ -162,7 +162,7 @@ void main() {
 
 export class Viewer {
 
-  constructor(url, width, height, viewport, window, onLoadCallback, onModelClickCallback=null) {
+  constructor(url, width, height, viewport, window, onLoadCallback, onModelClickCallback=null, onLoadProgressCallback=null) {
     this.url = url;
     this.width = width;
     this.height = height;
@@ -191,6 +191,7 @@ export class Viewer {
     this.rightPointerDownTime = 0;
     this.onLoadCallback = onLoadCallback;
     this.onModelClickCallback = onModelClickCallback;
+    this.onLoadProgressCallback = onLoadProgressCallback;
     this.importer = new Importer();
     this.model = null;
 
@@ -389,7 +390,7 @@ export class Viewer {
       this.customPlaneHelper = null;
     }
     this.clearSectionCapsAndStencils();
-    this.importer.LoadFile(this.url, this.onFileConverted.bind(this));
+    this.importer.LoadFile(this.url, this.onFileConverted.bind(this), this.onLoadProgressCallback);
   }
 
   onFileConverted(model) {

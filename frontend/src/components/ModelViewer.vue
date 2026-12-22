@@ -1326,7 +1326,7 @@ export default {
       default: false,
     },
   },
-  emits: ['model:loaded', 'object:clicked', 'section:changed', 'measure:changed', 'export:requested'],
+  emits: ['model:loaded', 'object:clicked', 'section:changed', 'measure:changed', 'export:requested', 'load:progress'],
   data: () => ({
     obj: null,
     objUrl: '',
@@ -1598,7 +1598,8 @@ export default {
           this.updateBounds();
           this.$emit('model:loaded', this.viewer);
         },
-        object3d => this.$emit('object:clicked', object3d)
+        object3d => this.$emit('object:clicked', object3d),
+        progress => this.$emit('load:progress', progress)
       );
       window.viewer = this.viewer;
       this.viewer.onContextMenuCallback = this.handleContextMenu.bind(this);

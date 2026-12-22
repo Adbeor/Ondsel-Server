@@ -9,6 +9,7 @@ import { OBJ_COLOR } from '@/threejs/libs/constants';
 import { cullDegenerateFaces } from './utils.js';
 import { Model } from '@/threejs/libs/model/model';
 import { ModelObject3D, ModelObjectType } from '@/threejs/libs/model/object';
+import { createLoadTelemetry } from '@/utils/viewerTelemetry';
 
 export class ImporterStep {
 
@@ -17,6 +18,7 @@ export class ImporterStep {
     this.file = null;
     this.worker = null;
     this.objects = [];
+    this.telemetry = null;
   }
 
   CanImportExtension(extension) {
@@ -31,22 +33,31 @@ export class ImporterStep {
     }
     this.worker = null;
     this.objects = [];
+    if (this.telemetry) {
+      this.telemetry.cancel();
+      this.telemetry = null;
+    }
   }
 
-  LoadFile(fileUrl, callback) {
+  LoadFile(fileUrl, callback, onProgress = null) {
     this.Reset();
     this.file = fileUrl;
+    const telemetry = createLoadTelemetry({ fileUrl, format: 'STEP' }, onProgress);
+    this.telemetry = telemetry;
+    telemetry.markFetchStart();
     fetch(fileUrl)
       .then(async response => {
         if (!response.ok) {
           throw new Error(`Failed to fetch STEP file: HTTP ${response.status}`);
         }
         const buffer = await response.arrayBuffer();
+        telemetry.markFetchDone(buffer.byteLength);
         const fileBuffer = new Uint8Array(buffer);
-        this.ImportContent(fileBuffer, callback);
+        this.ImportContent(fileBuffer, callback, telemetry);
       })
       .catch(err => {
         console.error('[ImporterStep] LoadFile error:', err);
+        telemetry.markError('fetch', err);
         callback(this.model);
       });
   }
@@ -198,14 +209,20 @@ export class ImporterStep {
     onFinish(this.model);
   }
 
-  ImportContent(fileContent, onFinish) {
+  ImportContent(fileContent, onFinish, telemetry = null) {
     const params = this.GetTessellationParams(fileContent.byteLength);
     const skipCull = fileContent.byteLength >= 4 * 1024 * 1024;
+    if (telemetry) {
+      telemetry.markPoolStarted(1, 1);
+      telemetry.markObjectStart(0, 'STEP_Document', fileContent.byteLength);
+    }
+    const startTs = performance.now();
 
     if (typeof Worker !== 'undefined') {
       try {
         const worker = new Worker('/occt-import-js/dist/occt-import-js-worker.js');
         this.worker = worker;
+        let settled = false;
 
         const cleanupWorker = () => {
           if (this.worker === worker) {
@@ -218,18 +235,49 @@ export class ImporterStep {
           }
         };
 
+        const timeoutTimer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          console.error('[ImporterStep] STEP Web Worker timed out after 120s');
+          cleanupWorker();
+          if (telemetry) {
+            telemetry.markObjectDone(0, 'STEP_Document', performance.now() - startTs, 'timeout', 'timeout 120s');
+            telemetry.markError('tessellate', new Error('STEP worker timed out after 120s'));
+          }
+          onFinish(this.model);
+        }, 120000);
+
         worker.addEventListener('message', (ev) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timeoutTimer);
           const { result, error } = ev.data || {};
           cleanupWorker();
           if (error) {
             console.error('[ImporterStep] Worker reported error:', error);
+            if (telemetry) {
+              telemetry.markObjectDone(0, 'STEP_Document', performance.now() - startTs, 'error', error);
+              telemetry.markError('tessellate', new Error(error));
+            }
+          } else if (telemetry) {
+            telemetry.markObjectDone(0, 'STEP_Document', performance.now() - startTs, 'ok');
           }
-          this.BuildModelFromOcctResult(result, onFinish);
+          this.BuildModelFromOcctResult(result, (m) => {
+            if (telemetry) telemetry.markComplete({ meshesBuilt: result?.meshes?.length || 0 });
+            onFinish(m);
+          });
         });
 
         worker.addEventListener('error', (err) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timeoutTimer);
           console.error('[ImporterStep] Worker crashed:', err);
           cleanupWorker();
+          if (telemetry) {
+            telemetry.markObjectDone(0, 'STEP_Document', performance.now() - startTs, 'error', err.message || 'worker crash');
+            telemetry.markError('worker', err);
+          }
           onFinish(this.model);
         });
 
@@ -260,10 +308,14 @@ export class ImporterStep {
         if (!data || !data.meshes || data.meshes.length === 0) {
           data = occt.ReadStepFile(fileContent, null);
         }
-        this.BuildModelFromOcctResult(data, onFinish);
+        this.BuildModelFromOcctResult(data, (m) => {
+          if (telemetry) telemetry.markComplete({ meshesBuilt: data?.meshes?.length || 0 });
+          onFinish(m);
+        });
       })
       .catch(err => {
         console.error('[ImporterStep] Main-thread STEP import error:', err);
+        if (telemetry) telemetry.markError('main_thread', err);
         onFinish(this.model);
       });
   }

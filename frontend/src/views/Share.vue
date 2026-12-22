@@ -136,7 +136,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
       >Open model in {{ siteConfig?.desktopApp?.name }} desktop app</v-tooltip>
     </v-btn>
   </v-navigation-drawer>
-  <ModelViewer ref="modelViewer" :full-screen="isWindowLoadedInIframe" @model:loaded="modelLoaded" @object:clicked="objectClicked" @section:changed="val => isSectionActive = val" @measure:changed="val => isMeasureActive = val" @export:requested="openExportModelDialog"/>
+  <ModelViewer ref="modelViewer" :full-screen="isWindowLoadedInIframe" @model:loaded="modelLoaded" @object:clicked="objectClicked" @section:changed="val => isSectionActive = val" @measure:changed="val => isMeasureActive = val" @export:requested="openExportModelDialog" @load:progress="onLoadProgress"/>
   <ObjectsListView v-if="!isWindowLoadedInIframe" ref="objectListView" v-model="isTreeOpen" :model="model" @select-given-object="objectSelected" />
   <div class="text-center">
     <v-dialog
@@ -202,12 +202,13 @@ SPDX-License-Identifier: AGPL-3.0-or-later
                   </v-row>
                   <v-row>
                     <v-progress-linear model-value="100" v-if="isModelLoaded"></v-progress-linear>
+                    <v-progress-linear v-else-if="loadProgressPercent !== null" :model-value="loadProgressPercent" color="primary"></v-progress-linear>
                     <v-progress-linear indeterminate v-else></v-progress-linear>
                   </v-row>
                   <v-row>
                     <div class="text-caption" v-if="uploadInProgress">File uploading...</div>
                     <div class="text-caption" v-else-if="model.isObjGenerationInProgress">Creating Mesh...</div>
-                    <div class="text-caption" v-else-if="model.isObjGenerated && !isModelLoaded">Mesh generated, loading...</div>
+                    <div class="text-caption" v-else-if="model.isObjGenerated && !isModelLoaded">{{ loadStatusDetail || 'Mesh generated, loading...' }}</div>
                     <div class="text-caption" v-else-if="isModelLoaded">Loaded</div>
                   </v-row>
                 </v-container>
@@ -332,6 +333,8 @@ export default {
     isSectionActive: false,
     isMeasureActive: false,
     isTreeOpen: true,
+    loadProgressPercent: null,
+    loadStatusDetail: '',
     error: '',
     isShareLinkDialogActive: false,
     isDrawerOpen: false,
@@ -482,6 +485,15 @@ export default {
     openShareLinkDialog() {
       this.isShareLinkDialogActive = true;
       this.$refs.shareLinkDialog.$data.dialog = true;
+    },
+    onLoadProgress(progress) {
+      if (!progress) return;
+      if (typeof progress.percent === 'number') {
+        this.loadProgressPercent = progress.percent;
+      }
+      if (progress.detail) {
+        this.loadStatusDetail = progress.detail;
+      }
     },
     modelLoaded(viewer) {
       if (this.isReloadingOBJ) {

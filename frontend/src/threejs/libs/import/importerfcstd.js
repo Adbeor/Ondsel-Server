@@ -10,6 +10,7 @@ import { GetFileExtension } from '../utils/fileutils.js';
 import { ArrayBufferToUtf8String } from '../utils/bufferutils.js';
 import { Property, PropertyGroup, PropertyType } from '../model/property.js';
 import { readShapeAppearance, intToRgba, cullDegenerateFaces } from './utils.js';
+import { createLoadTelemetry } from '@/utils/viewerTelemetry';
 
 import * as fflate from 'fflate';
 import { OBJ_COLOR } from '@/threejs/libs/constants';
@@ -678,6 +679,7 @@ export class ImporterFcstd
         this.workers = [];
         this.document = null;
         this.objects = [];
+        this.telemetry = null;
     }
 
     SetError(error) {
@@ -704,6 +706,10 @@ export class ImporterFcstd
             this.workers.forEach (w => w.terminate ());
             this.workers = [];
         }
+        if (this.telemetry) {
+            this.telemetry.cancel();
+            this.telemetry = null;
+        }
         this.document = null;
     }
 
@@ -719,25 +725,51 @@ export class ImporterFcstd
             this.workers.forEach (w => w.terminate ());
             this.workers = [];
         }
+        if (this.telemetry) {
+            this.telemetry.cancel();
+            this.telemetry = null;
+        }
         this.document = new FreeCadDocument ();
     }
 
-    LoadFile(fileUrl, callback) {
+    LoadFile(fileUrl, callback, onProgress = null) {
         this.file = fileUrl;
         this.ResetContent();
-        fetch(fileUrl).then(async response => {
-            let buffer = await response.arrayBuffer ();
-            let fileBuffer = new Uint8Array (buffer);
-            this.ImportContent(fileBuffer, callback);
-        });
+        const telemetry = createLoadTelemetry({ fileUrl, format: 'FCStd' }, onProgress);
+        this.telemetry = telemetry;
+        telemetry.markFetchStart();
+        fetch(fileUrl)
+            .then(async response => {
+                if (!response.ok) {
+                    throw new Error(`HTTP ${response.status} while downloading FCStd`);
+                }
+                const buffer = await response.arrayBuffer();
+                telemetry.markFetchDone(buffer.byteLength);
+                const fileBuffer = new Uint8Array(buffer);
+                this.ImportContent(fileBuffer, callback, telemetry);
+            })
+            .catch(err => {
+                console.error('[ImporterFcstd] LoadFile failed:', err);
+                telemetry.markError('fetch', err);
+                callback(this.model);
+            });
     }
 
-    ImportContent (fileContent, onFinish)
+    ImportContent (fileContent, onFinish, telemetry = null)
     {
-        let result = this.document.Init (fileContent);
+        let result;
+        try {
+            result = this.document.Init (fileContent);
+        } catch (err) {
+            console.error('[ImporterFcstd] Document.Init failed:', err);
+            if (telemetry) telemetry.markError('unzip', err);
+            onFinish (this.model);
+            return;
+        }
         if (result === DocumentInitResult.NoDocumentXml) {
             this.SetError ('No Document.xml found.');
-            onFinish ();
+            if (telemetry) telemetry.markError('parse', new Error('No Document.xml found'));
+            onFinish (this.model);
             return;
         }
 
@@ -746,12 +778,13 @@ export class ImporterFcstd
         }
 
         this.model.propertyBagObject = this.document.GetPropertyBagObject();
-        this.ConvertObjects (this.document, onFinish);
+        this.ConvertObjects (this.document, onFinish, telemetry);
     }
 
-    ConvertObjects (document, onFinish)
+    ConvertObjects (document, onFinish, telemetry = null)
     {
         let objects = document.GetObjectListToConvert ();
+        if (telemetry) telemetry.markUnzipDone(objects.length);
         const imageObjects = [];
         for (const [, object] of document.objectData) {
           if (object.type === 'Image::ImagePlane') {
@@ -815,19 +848,36 @@ export class ImporterFcstd
         let convertedCount = 0;
 
         const getParamsForObject = (obj) => {
-            const isLarge = obj.fileContent && obj.fileContent.byteLength > 2 * 1024 * 1024;
+            const bytes = obj.fileContent ? obj.fileContent.byteLength : 0;
+            if (bytes > 6 * 1024 * 1024) {
+                return {
+                    linearDeflectionType: 'bounding_box_ratio',
+                    linearDeflection: 0.0035,
+                    angularDeflection: 0.55
+                };
+            }
+            if (bytes > 2 * 1024 * 1024) {
+                return {
+                    linearDeflectionType: 'bounding_box_ratio',
+                    linearDeflection: 0.002,
+                    angularDeflection: 0.42
+                };
+            }
             return {
                 linearDeflectionType: 'absolute_value',
-                linearDeflection: isLarge ? 0.2 : 0.1,
-                angularDeflection: isLarge ? 0.4 : 0.3
+                linearDeflection: 0.1,
+                angularDeflection: 0.3
             };
         };
         const getFallbackParamsForObject = (obj) => {
-            const isLarge = obj.fileContent && obj.fileContent.byteLength > 2 * 1024 * 1024;
+            const bytes = obj.fileContent ? obj.fileContent.byteLength : 0;
+            if (bytes > 2 * 1024 * 1024) {
+                return null;
+            }
             return {
                 linearDeflectionType: 'absolute_value',
-                linearDeflection: isLarge ? 0.1 : 0.05,
-                angularDeflection: isLarge ? 0.35 : 0.2
+                linearDeflection: 0.05,
+                angularDeflection: 0.2
             };
         };
 
@@ -1010,6 +1060,7 @@ export class ImporterFcstd
               }
             }
             Promise.all(imagePromises).then(() => {
+              if (telemetry) telemetry.markComplete({ meshesBuilt: freeCadToModelObject.size });
               onFinish(this.model);
             });
         };
@@ -1019,86 +1070,170 @@ export class ImporterFcstd
             return;
         }
 
-        // Try parallel Web Worker pool for responsive UI and multi-core acceleration
+        // Parallel Web Worker pool with RAM-safe concurrency, per-object timeout,
+        // and automatic worker respawn on WASM crash/OOM so loading never deadlocks.
         if (typeof Worker !== 'undefined') {
-            const poolSize = Math.max(2, Math.min(navigator.hardwareConcurrency || 4, 6));
+            const totalBrepBytes = objects.reduce((acc, o) => acc + (o.fileContent ? o.fileContent.byteLength : 0), 0);
+            const maxBrepBytes = objects.reduce((acc, o) => Math.max(acc, o.fileContent ? o.fileContent.byteLength : 0), 0);
+            const isHeavyModel = maxBrepBytes > 10 * 1024 * 1024 || totalBrepBytes > 40 * 1024 * 1024;
+            const lowMemDevice = typeof navigator !== 'undefined' && navigator.deviceMemory && navigator.deviceMemory <= 4;
+            const maxWorkers = isHeavyModel ? (lowMemDevice ? 1 : 2) : (lowMemDevice ? 2 : 4);
+            const poolSize = Math.max(1, Math.min(navigator.hardwareConcurrency || 4, maxWorkers, totalObjects));
+            if (telemetry) telemetry.markPoolStarted(poolSize, totalObjects);
+
             this.workers = [];
             let nextIndex = 0;
             let finished = false;
+            const completedIds = new Set();
 
-            const sendNext = (worker) => {
-                if (finished) return;
-                if (nextIndex < totalObjects) {
-                    const currentIndex = nextIndex++;
-                    const obj = objects[currentIndex];
-                    const objParams = getParamsForObject(obj);
-                    const objFallback = getFallbackParamsForObject(obj);
-                    worker.postMessage({
-                        id: currentIndex,
-                        format: 'brep',
-                        buffer: obj.fileContent,
-                        params: objParams,
-                        fallbackParams: objFallback
+            const checkAllDone = () => {
+                if (finished) return true;
+                if (convertedCount >= totalObjects) {
+                    finished = true;
+                    this.workers.forEach(w => {
+                        try { w.terminate(); } catch (e) {}
                     });
+                    this.workers = [];
+                    finishConversion();
+                    return true;
                 }
+                return false;
             };
 
-            for (let i = 0; i < poolSize; i++) {
+            const spawnWorker = () => {
                 let worker;
                 try {
                     worker = new Worker('/occt-import-js/dist/occt-import-js-worker.js');
                 } catch (e) {
-                    console.warn('Worker creation failed, falling back to main thread', e);
-                    break;
+                    console.warn('[ImporterFcstd] Worker creation failed:', e);
+                    return null;
                 }
 
-                worker.onmessage = (ev) => {
-                    if (finished) return;
-                    const { id, result, error } = ev.data;
-                    if (error) {
-                        console.warn('Worker reported error for object ID', id, error);
+                let activeJob = null;
+
+                const clearJobTimer = () => {
+                    if (activeJob && activeJob.timer) {
+                        clearTimeout(activeJob.timer);
+                        activeJob.timer = null;
                     }
-                    if (id !== undefined && id < totalObjects) {
-                        const obj = objects[id];
-                        if (result && result.meshes) {
-                            try {
-                                const object3d = this.OnFileConverted(obj, result, null);
-                                if (object3d) {
-                                    freeCadToModelObject.set(obj.name, object3d);
-                                }
-                            } catch (e) {
-                                console.error('Error in OnFileConverted for', obj.name, e);
+                };
+
+                const replaceDeadWorker = () => {
+                    try { worker.terminate(); } catch (e) {}
+                    const idx = this.workers.indexOf(worker);
+                    if (idx > -1) this.workers.splice(idx, 1);
+                    if (!finished && nextIndex < totalObjects) {
+                        const fresh = spawnWorker();
+                        if (fresh) {
+                            this.workers.push(fresh);
+                            fresh._sendNext();
+                        }
+                    }
+                };
+
+                const finishCurrentJob = (status, result = null, errorMsg = null) => {
+                    if (!activeJob) return;
+                    clearJobTimer();
+                    const job = activeJob;
+                    activeJob = null;
+
+                    if (completedIds.has(job.id)) return;
+                    completedIds.add(job.id);
+
+                    const durationMs = performance.now() - job.startedAt;
+                    if (status === 'ok' && result && result.meshes) {
+                        try {
+                            const object3d = this.OnFileConverted(job.obj, result, null);
+                            if (object3d) {
+                                freeCadToModelObject.set(job.obj.name, object3d);
                             }
+                        } catch (e) {
+                            console.error('[ImporterFcstd] Error in OnFileConverted for', job.obj.name, e);
+                            status = 'error';
+                            errorMsg = e.message || String(e);
                         }
                     }
 
+                    if (telemetry) {
+                        telemetry.markObjectDone(job.id, job.obj.name, durationMs, status, errorMsg);
+                    }
                     convertedCount++;
-                    if (convertedCount >= totalObjects) {
-                        finished = true;
-                        this.workers.forEach(w => w.terminate());
-                        this.workers = [];
-                        finishConversion();
-                    } else {
-                        sendNext(worker);
+                    checkAllDone();
+                };
+
+                worker._sendNext = () => {
+                    if (finished) return;
+                    if (nextIndex >= totalObjects) return;
+
+                    const currentIndex = nextIndex++;
+                    const obj = objects[currentIndex];
+                    const bytes = obj.fileContent ? obj.fileContent.byteLength : 0;
+                    const objParams = getParamsForObject(obj);
+                    const objFallback = getFallbackParamsForObject(obj);
+                    const skipCull = bytes > 5 * 1024 * 1024;
+                    const timeoutMs = bytes > 8 * 1024 * 1024 ? 60000 : 30000;
+
+                    activeJob = {
+                        id: currentIndex,
+                        obj,
+                        startedAt: performance.now(),
+                        timer: setTimeout(() => {
+                            console.warn(`[ImporterFcstd] Worker timeout (${timeoutMs}ms) on ${obj.name} (${(bytes / 1048576).toFixed(2)} MB)`);
+                            finishCurrentJob('timeout', null, `timeout ${timeoutMs}ms`);
+                            replaceDeadWorker();
+                        }, timeoutMs),
+                    };
+
+                    if (telemetry) {
+                        telemetry.markObjectStart(currentIndex, obj.name, bytes);
+                    }
+
+                    try {
+                        worker.postMessage({
+                            id: currentIndex,
+                            format: 'brep',
+                            buffer: obj.fileContent,
+                            params: objParams,
+                            fallbackParams: objFallback,
+                            skipCull
+                        });
+                    } catch (postErr) {
+                        console.error('[ImporterFcstd] postMessage failed for', obj.name, postErr);
+                        finishCurrentJob('error', null, postErr.message || String(postErr));
+                        replaceDeadWorker();
+                    }
+                };
+
+                worker.onmessage = (ev) => {
+                    if (finished) return;
+                    const { result, error } = ev.data || {};
+                    if (error) {
+                        console.warn('[ImporterFcstd] Worker reported error:', error);
+                        finishCurrentJob('error', null, error);
+                        replaceDeadWorker();
+                        return;
+                    }
+                    finishCurrentJob('ok', result, null);
+                    if (!finished) {
+                        worker._sendNext();
                     }
                 };
 
                 worker.onerror = (err) => {
-                    console.error('Worker error:', err);
-                    if (finished) return;
-                    convertedCount++;
-                    if (convertedCount >= totalObjects) {
-                        finished = true;
-                        this.workers.forEach(w => w.terminate());
-                        this.workers = [];
-                        finishConversion();
-                    } else {
-                        sendNext(worker);
-                    }
+                    const msg = err && err.message ? err.message : 'Worker crashed (possible WASM OOM)';
+                    console.error('[ImporterFcstd] Worker error:', msg, err);
+                    finishCurrentJob('error', null, msg);
+                    replaceDeadWorker();
                 };
 
-                this.workers.push(worker);
-                sendNext(worker);
+                return worker;
+            };
+
+            for (let i = 0; i < poolSize; i++) {
+                const w = spawnWorker();
+                if (!w) break;
+                this.workers.push(w);
+                w._sendNext();
             }
 
             if (this.workers.length > 0) {

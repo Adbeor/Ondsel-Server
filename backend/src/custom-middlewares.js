@@ -213,6 +213,43 @@ function handleStatusEndpoint(app) {
   )
 }
 
+function handleViewerTelemetry(app) {
+  app.post(
+    '/viewer-telemetry',
+    (req, res) => {
+      try {
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const ip = req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'unknown';
+        const summary = {
+          ip: String(ip).split(',')[0].trim(),
+          event: String(body.event || 'unknown').slice(0, 40),
+          sessionId: String(body.sessionId || '').slice(0, 24),
+          fileName: String(body.fileName || '').slice(0, 120),
+          format: String(body.format || '').slice(0, 16),
+          phase: String(body.phase || '').slice(0, 32),
+          elapsedMs: Number(body.elapsedMs) || 0,
+          sizeMB: Number(body.sizeMB) || 0,
+          fetchMs: Number(body.fetchMs) || 0,
+          unzipMs: Number(body.unzipMs) || 0,
+          poolSize: Number(body.poolSize) || 0,
+          totalObjects: Number(body.totalObjects) || 0,
+          completedObjects: Number(body.completedObjects) || 0,
+          failedObjects: Number(body.failedObjects) || 0,
+          timedOutObjects: Number(body.timedOutObjects) || 0,
+          activeObjects: Array.isArray(body.activeObjects) ? body.activeObjects.slice(0, 6) : [],
+          slowestObjects: Array.isArray(body.slowestObjects) ? body.slowestObjects.slice(0, 6) : [],
+          errors: Array.isArray(body.errors) ? body.errors.slice(0, 8) : [],
+          device: body.device && typeof body.device === 'object' ? body.device : null,
+        };
+        logger.info(`[VIEWER-TELEMETRY] ${JSON.stringify(summary)}`);
+      } catch (e) {
+        logger.warn(`[VIEWER-TELEMETRY] failed to log payload: ${e.message}`);
+      }
+      res.status(204).end();
+    }
+  );
+}
+
 export function registerCustomMiddlewares(app) {
   handleDownloadSharedModelFile(app);
   handleDownloadFile(app);
@@ -220,5 +257,6 @@ export function registerCustomMiddlewares(app) {
   handleLocalFileDownload(app);
   handlePublicBrandingFileDownload(app);
   handleStatusEndpoint(app);
+  handleViewerTelemetry(app);
 }
 

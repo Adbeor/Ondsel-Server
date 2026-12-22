@@ -26,13 +26,13 @@ export class Importer {
     return path.split('/').pop();
   }
 
-  LoadFile(fileUrl, callback) {
+  LoadFile(fileUrl, callback, onProgress = null) {
     const fileName = this.GetFileNameFromUrl(fileUrl);
     const fileExtension = fileName.split('.').pop().toUpperCase();
     for (let importer of this.importers) {
       if (importer.CanImportExtension(fileExtension)) {
         this.activeImporter = importer;
-        this.activeImporter.LoadFile(fileUrl, callback)
+        this.activeImporter.LoadFile(fileUrl, callback, onProgress);
       }
     }
   }
