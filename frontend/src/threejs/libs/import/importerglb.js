@@ -18,6 +18,154 @@ const NODE_KIND_TO_TYPE = {
   Image: ModelObjectType.Image,
 };
 
+/**
+ * Compute area-weighted, crease-angle-split vertex normals from an indexed BufferGeometry.
+ * Keeps flat CAD faces, 90-degree edges, and chamfers razor-sharp while keeping curved
+ * fillets/cylinders/organic surfaces smoothly shaded — eliminating the "inflated pillow"
+ * artifact caused by averaging normals across sharp shared CAD vertices.
+ */
+function computeCreasedNormals(geometry, creaseAngleDeg = 35) {
+  if (!geometry || !geometry.attributes || !geometry.attributes.position) {
+    return geometry;
+  }
+  if (geometry.attributes.normal) {
+    return geometry;
+  }
+  if (!geometry.index) {
+    geometry.computeVertexNormals();
+    return geometry;
+  }
+
+  const posAttr = geometry.attributes.position;
+  const pos = posAttr.array;
+  const vertCount = posAttr.count;
+  const idx = geometry.index.array;
+  const triCount = Math.floor(idx.length / 3);
+  if (triCount === 0 || vertCount === 0) {
+    geometry.computeVertexNormals();
+    return geometry;
+  }
+
+  const rawN = new Float32Array(triCount * 3);
+  const unitN = new Float32Array(triCount * 3);
+  const counts = new Uint32Array(vertCount);
+
+  for (let t = 0; t < triCount; t++) {
+    const t3 = t * 3;
+    const i0 = idx[t3];
+    const i1 = idx[t3 + 1];
+    const i2 = idx[t3 + 2];
+    counts[i0]++;
+    counts[i1]++;
+    counts[i2]++;
+
+    const p0 = i0 * 3;
+    const p1 = i1 * 3;
+    const p2 = i2 * 3;
+
+    const e1x = pos[p1] - pos[p0];
+    const e1y = pos[p1 + 1] - pos[p0 + 1];
+    const e1z = pos[p1 + 2] - pos[p0 + 2];
+
+    const e2x = pos[p2] - pos[p0];
+    const e2y = pos[p2 + 1] - pos[p0 + 1];
+    const e2z = pos[p2 + 2] - pos[p0 + 2];
+
+    // Cross product magnitude = 2 * triangle area (natural area weighting)
+    const nx = e1y * e2z - e1z * e2y;
+    const ny = e1z * e2x - e1x * e2z;
+    const nz = e1x * e2y - e1y * e2x;
+
+    rawN[t3] = nx;
+    rawN[t3 + 1] = ny;
+    rawN[t3 + 2] = nz;
+
+    const len = Math.hypot(nx, ny, nz);
+    if (len > 1e-12) {
+      const inv = 1.0 / len;
+      unitN[t3] = nx * inv;
+      unitN[t3 + 1] = ny * inv;
+      unitN[t3 + 2] = nz * inv;
+    }
+  }
+
+  // Build compact CSR adjacency table: vertex -> incident triangles
+  const offsets = new Uint32Array(vertCount + 1);
+  for (let v = 0; v < vertCount; v++) {
+    offsets[v + 1] = offsets[v] + counts[v];
+  }
+  const cursor = new Uint32Array(offsets);
+  const vertTris = new Uint32Array(triCount * 3);
+  for (let t = 0; t < triCount; t++) {
+    const t3 = t * 3;
+    vertTris[cursor[idx[t3]]++] = t;
+    vertTris[cursor[idx[t3 + 1]]++] = t;
+    vertTris[cursor[idx[t3 + 2]]++] = t;
+  }
+
+  const cosThresh = Math.cos((creaseAngleDeg * Math.PI) / 180);
+  const outPos = new Float32Array(triCount * 9);
+  const outNorm = new Float32Array(triCount * 9);
+
+  for (let t = 0; t < triCount; t++) {
+    const t3 = t * 3;
+    const t9 = t * 9;
+    const unx = unitN[t3];
+    const uny = unitN[t3 + 1];
+    const unz = unitN[t3 + 2];
+    const rnx = rawN[t3];
+    const rny = rawN[t3 + 1];
+    const rnz = rawN[t3 + 2];
+
+    for (let c = 0; c < 3; c++) {
+      const v = idx[t3 + c];
+      const vp = v * 3;
+      const outOff = t9 + c * 3;
+
+      outPos[outOff] = pos[vp];
+      outPos[outOff + 1] = pos[vp + 1];
+      outPos[outOff + 2] = pos[vp + 2];
+
+      let sx = rnx;
+      let sy = rny;
+      let sz = rnz;
+
+      const start = offsets[v];
+      const end = offsets[v + 1];
+      for (let k = start; k < end; k++) {
+        const t2 = vertTris[k];
+        if (t2 === t) continue;
+        const t23 = t2 * 3;
+        const dot = unx * unitN[t23] + uny * unitN[t23 + 1] + unz * unitN[t23 + 2];
+        if (dot >= cosThresh) {
+          sx += rawN[t23];
+          sy += rawN[t23 + 1];
+          sz += rawN[t23 + 2];
+        }
+      }
+
+      const slen = Math.hypot(sx, sy, sz);
+      if (slen > 1e-12) {
+        const inv = 1.0 / slen;
+        outNorm[outOff] = sx * inv;
+        outNorm[outOff + 1] = sy * inv;
+        outNorm[outOff + 2] = sz * inv;
+      } else {
+        outNorm[outOff] = unx;
+        outNorm[outOff + 1] = uny;
+        outNorm[outOff + 2] = unz;
+      }
+    }
+  }
+
+  const creasedGeom = new THREE.BufferGeometry();
+  creasedGeom.setAttribute('position', new THREE.BufferAttribute(outPos, 3));
+  creasedGeom.setAttribute('normal', new THREE.BufferAttribute(outNorm, 3));
+  creasedGeom.computeBoundingBox();
+  creasedGeom.computeBoundingSphere();
+  return creasedGeom;
+}
+
 export class ImporterGlb {
   constructor() {
     this.model = new Model();
@@ -140,16 +288,17 @@ export class ImporterGlb {
       return 0;
     }
 
-    const normalsComputed = new Set();
+    const processedGeomMap = new Map();
     let totalMeshes = 0;
 
     const prepareGeometry = (geom) => {
       if (!geom) return geom;
-      if (!geom.attributes.normal && !normalsComputed.has(geom.uuid)) {
-        geom.computeVertexNormals();
-        normalsComputed.add(geom.uuid);
+      if (processedGeomMap.has(geom.uuid)) {
+        return processedGeomMap.get(geom.uuid);
       }
-      return geom;
+      const prepared = computeCreasedNormals(geom, 35);
+      processedGeomMap.set(geom.uuid, prepared);
+      return prepared;
     };
 
     const convertNode = (threeNode, parentModelObj, parentHidden) => {
