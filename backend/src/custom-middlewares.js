@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import axios from 'axios';
+import crypto from 'crypto';
+import zlib from 'zlib';
 import { logger } from './logger.js';
 import _ from 'lodash';
 import { readFile } from 'fs/promises';
@@ -253,6 +255,303 @@ function handleViewerTelemetry(app) {
   );
 }
 
+/**
+ * Minimal zero-dependency ZIP central-directory entry reader for extracting
+ * Document.xml or a single *.brp shape file from a local .FCStd archive in ~5ms
+ * without touching FreeCAD or Celery.
+ */
+function readZipEntryFromFile(zipPath, targetEntryName) {
+  const buf = fs.readFileSync(zipPath);
+  const len = buf.length;
+  // Locate End of Central Directory record (0x06054b50) within last 64KB
+  const minPos = Math.max(0, len - 65557);
+  let eocdPos = -1;
+  for (let i = len - 22; i >= minPos; i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) {
+      eocdPos = i;
+      break;
+    }
+  }
+  if (eocdPos === -1) {
+    return null;
+  }
+
+  const cdOffset = buf.readUInt32LE(eocdPos + 16);
+  const cdEntries = buf.readUInt16LE(eocdPos + 10);
+  let pos = cdOffset;
+
+  for (let i = 0; i < cdEntries && pos + 46 <= len; i++) {
+    if (buf.readUInt32LE(pos) !== 0x02014b50) break;
+    const compression = buf.readUInt16LE(pos + 10);
+    const compSize = buf.readUInt32LE(pos + 20);
+    const nameLen = buf.readUInt16LE(pos + 28);
+    const extraLen = buf.readUInt16LE(pos + 30);
+    const commentLen = buf.readUInt16LE(pos + 32);
+    const localHeaderOffset = buf.readUInt32LE(pos + 42);
+    const entryName = buf.toString('utf8', pos + 46, pos + 46 + nameLen);
+
+    if (entryName === targetEntryName) {
+      if (localHeaderOffset + 30 > len || buf.readUInt32LE(localHeaderOffset) !== 0x04034b50) {
+        return null;
+      }
+      const lhNameLen = buf.readUInt16LE(localHeaderOffset + 26);
+      const lhExtraLen = buf.readUInt16LE(localHeaderOffset + 28);
+      const dataStart = localHeaderOffset + 30 + lhNameLen + lhExtraLen;
+      const compData = buf.subarray(dataStart, dataStart + compSize);
+      if (compression === 0) {
+        return Buffer.from(compData);
+      }
+      if (compression === 8) {
+        return zlib.inflateRawSync(compData);
+      }
+      return null;
+    }
+
+    pos += 46 + nameLen + extraLen + commentLen;
+  }
+  return null;
+}
+
+function escapeRegex(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function extractFcstdPartBrep(zipPath, requestedRealName) {
+  const docXmlBuf = readZipEntryFromFile(zipPath, 'Document.xml');
+  if (!docXmlBuf) return null;
+  const xml = docXmlBuf.toString('utf8');
+
+  const getObjectBlock = (objName) => {
+    const re = new RegExp(`<Object\\s+name="${escapeRegex(objName)}"[^>]*>([\\s\\S]*?)<\\/Object>`);
+    const m = xml.match(re);
+    return m ? m[1] : null;
+  };
+
+  let targetName = requestedRealName;
+  for (let depth = 0; depth < 6; depth++) {
+    const block = getObjectBlock(targetName);
+    if (!block) break;
+    // Check if it has a direct Shape .brp file
+    const shapeMatch = block.match(/<Property\s+name="Shape"[^>]*>[\s\S]*?<Part\s+file="([^"]+)"/);
+    if (shapeMatch && shapeMatch[1]) {
+      const brepBuf = readZipEntryFromFile(zipPath, shapeMatch[1]);
+      if (brepBuf) {
+        return { brepBuffer: brepBuf, resolvedTarget: targetName, brepFile: shapeMatch[1] };
+      }
+    }
+    // Otherwise follow App::Link LinkedObject (<XLink ... name="Target"/> or <Link value="Target"/>)
+    const linkPropMatch = block.match(/<Property\s+name="LinkedObject"[^>]*>([\s\S]*?)<\/Property>/);
+    if (linkPropMatch && linkPropMatch[1]) {
+      const inner = linkPropMatch[1];
+      const xlinkName = inner.match(/<XLink[^>]*\sname="([^"]+)"/) || inner.match(/<Link[^>]*\svalue="([^"]+)"/);
+      if (xlinkName && xlinkName[1] && xlinkName[1] !== targetName) {
+        targetName = xlinkName[1];
+        continue;
+      }
+    }
+    break;
+  }
+  return null;
+}
+
+function getFcWorkerBaseUrl(app) {
+  const raw = app.get('fcWorkerUrl') || 'http://localhost:8080/2015-03-31/functions/function/invocations';
+  try {
+    const u = new URL(raw);
+    return `${u.protocol}//${u.host}`;
+  } catch (e) {
+    return 'http://localhost:8080';
+  }
+}
+
+function handleModelPartBrep(app) {
+  app.get(
+    '/models/:id/part-brep',
+    tryToAuthentication,
+    async (req, res) => {
+      try {
+        const { id } = req.params;
+        const realName = String(req.query?.realName || '').trim();
+        if (!realName || realName.length > 200) {
+          return res.status(400).json({ error: 'Missing or invalid realName' });
+        }
+
+        const model = await app.service('models').get(id, {
+          provider: 'rest',
+          user: req.feathers?.user,
+          authentication: req.feathers?.authentication,
+          query: req.query || {},
+        });
+        if (!model || !model.uniqueFileName) {
+          return res.status(404).json({ error: 'Model source file not found' });
+        }
+        if (!model.uniqueFileName.toUpperCase().endsWith('.FCSTD')) {
+          return res.status(400).json({ error: 'Direct BRP extraction is only available for FCStd models' });
+        }
+
+        const zipPath = resolveInsideDirectory('uploads', model.uniqueFileName);
+        if (!zipPath || !fs.existsSync(zipPath)) {
+          return res.status(404).json({ error: 'Source file not available on local storage' });
+        }
+
+        const extracted = extractFcstdPartBrep(zipPath, realName);
+        if (!extracted) {
+          return res.status(404).json({ error: `Shape BRep not found for part ${realName}` });
+        }
+
+        res.setHeader('Content-Type', 'application/octet-stream');
+        res.setHeader('X-Resolved-Target', extracted.resolvedTarget);
+        res.setHeader('Access-Control-Expose-Headers', 'X-Resolved-Target');
+        return res.send(extracted.brepBuffer);
+      } catch (e) {
+        logger.warn(`[PART-BREP] ${e.message}`);
+        return res.status(e.code || 500).json({ error: e.message || 'Failed to extract part BRP' });
+      }
+    }
+  );
+}
+
+function handleModelRefinePart(app) {
+  app.post(
+    '/models/:id/refine-part',
+    tryToAuthentication,
+    async (req, res) => {
+      try {
+        const { id } = req.params;
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const realName = String(body.realName || '').trim();
+        const targetNames = Array.isArray(body.targetNames)
+          ? body.targetNames.map(x => String(x || '').trim()).filter(Boolean).slice(0, 24)
+          : [];
+        const forceRecompute = Boolean(body.force);
+
+        if (!realName || realName.length > 200) {
+          return res.status(400).json({ error: 'Missing or invalid realName' });
+        }
+
+        const model = await app.service('models').get(id, {
+          provider: 'rest',
+          user: req.feathers?.user,
+          authentication: req.feathers?.authentication,
+          query: req.query || {},
+        });
+        if (!model || !model.uniqueFileName) {
+          return res.status(404).json({ error: 'Model not found' });
+        }
+
+        const uploadService = app.service('upload');
+        const ext = model.uniqueFileName.toUpperCase().split('.').pop();
+        const isFcstd = ext === 'FCSTD';
+        const isStep = ext === 'STEP' || ext === 'STP';
+
+        // 1. Persistent HD cache hit check (0% server CPU!)
+        const existingMeta = model.hdParts && model.hdParts[realName];
+        if (!forceRecompute && existingMeta && existingMeta.fileName) {
+          const cachedObj = await uploadService.get(existingMeta.fileName);
+          if (cachedObj && cachedObj.url) {
+            return res.json({
+              status: 'cached',
+              source: 'cache',
+              realName,
+              url: cachedObj.url,
+              fileName: existingMeta.fileName,
+              resolvedTargets: existingMeta.resolvedTargets || [realName],
+            });
+          }
+        }
+
+        if (!isFcstd && !isStep) {
+          return res.status(400).json({ error: `HD refinement not supported for .${ext}` });
+        }
+
+        const authHeader = req.headers.authorization || '';
+        const accessToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+
+        // Anonymous public viewer without JWT cannot upload to server cache — offer instant local WASM fallback
+        if (!accessToken) {
+          return res.json({
+            status: 'server_busy',
+            reason: 'unauthenticated_fallback',
+            fallbackMode: isFcstd ? 'brep' : 'none',
+            brepUrl: isFcstd ? `/models/${id}/part-brep?realName=${encodeURIComponent(realName)}` : null,
+          });
+        }
+
+        const hash16 = crypto.createHash('sha256').update(realName).digest('hex').slice(0, 16);
+        const hdFileName = `${id}_hd_${hash16}.GLB`;
+        const workerBase = getFcWorkerBaseUrl(app);
+
+        // 2. Ask FC-Worker C++ synchronously (returns 503 in <5ms if Celery is busy!)
+        let workerData = null;
+        try {
+          const workerRes = await axios.post(
+            `${workerBase}/refine-part-sync`,
+            {
+              id,
+              fileName: model.uniqueFileName,
+              realName,
+              targetNames: targetNames.length > 0 ? targetNames : [realName],
+              hdFileName,
+              accessToken,
+            },
+            { timeout: 28000 }
+          );
+          workerData = workerRes.data;
+        } catch (workerErr) {
+          const status = workerErr.response?.status;
+          const reason = workerErr.response?.data?.detail?.reason || workerErr.message || 'worker_busy';
+          logger.info(`[REFINE-PART] Worker unavailable/busy (${status || 'err'}: ${reason}) for ${id}/${realName} — signaling client local fallback`);
+          return res.json({
+            status: 'server_busy',
+            reason,
+            fallbackMode: isFcstd ? 'brep' : 'none',
+            brepUrl: isFcstd ? `/models/${id}/part-brep?realName=${encodeURIComponent(realName)}` : null,
+          });
+        }
+
+        // 3. Persist in model.hdParts so EVERY future open serves this part in HD automatically!
+        const resolvedTargets = Array.isArray(workerData?.resolvedTargets) && workerData.resolvedTargets.length > 0
+          ? workerData.resolvedTargets
+          : [realName];
+
+        const nextHdParts = { ...(model.hdParts || {}) };
+        const cacheEntry = {
+          fileName: hdFileName,
+          resolvedTargets,
+          sizeBytes: workerData?.stats?.size_bytes || 0,
+          updatedAt: Date.now(),
+        };
+        nextHdParts[realName] = cacheEntry;
+        for (const rt of resolvedTargets) {
+          if (rt && !nextHdParts[rt]) {
+            nextHdParts[rt] = cacheEntry;
+          }
+        }
+
+        try {
+          await app.service('models')._patch(id, { hdParts: nextHdParts });
+        } catch (patchErr) {
+          logger.warn(`[REFINE-PART] Could not persist hdParts on model ${id}: ${patchErr.message}`);
+        }
+
+        const signed = await uploadService.get(hdFileName);
+        return res.json({
+          status: 'ok',
+          source: 'server',
+          realName,
+          url: signed.url,
+          fileName: hdFileName,
+          resolvedTargets,
+          stats: workerData?.stats || null,
+        });
+      } catch (e) {
+        logger.error(`[REFINE-PART] Unexpected error: ${e.message}`);
+        return res.status(e.code || 500).json({ error: e.message || 'HD refinement failed' });
+      }
+    }
+  );
+}
+
 export function registerCustomMiddlewares(app) {
   handleDownloadSharedModelFile(app);
   handleDownloadFile(app);
@@ -261,5 +560,7 @@ export function registerCustomMiddlewares(app) {
   handlePublicBrandingFileDownload(app);
   handleStatusEndpoint(app);
   handleViewerTelemetry(app);
+  handleModelPartBrep(app);
+  handleModelRefinePart(app);
 }
 

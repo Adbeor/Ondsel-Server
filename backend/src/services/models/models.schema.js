@@ -67,6 +67,8 @@ export const modelSchema = Type.Object(
     latestLogErrorIdForObjExportCommand: logErrorIdType,
     // viewer file key
     generatedFileExtensionForViewer: Type.Optional(Type.String()),
+    // cached on-demand HD refined parts: { [realName]: { fileName, resolvedTargets, updatedAt, sizeBytes } }
+    hdParts: Type.Optional(Type.Record(Type.String(), Type.Any())),
   },
   { $id: 'Model', additionalProperties: false }
 )
@@ -165,7 +167,32 @@ export const modelResolver = resolve({
   }),
   haveWriteAccess: virtual(async (_message, context) => {
     return !context.$isModelBelongsToOpenWorkspace;
-  })
+  }),
+  hdPartUrls: virtual(async (message, context) => {
+    if (!message.hdParts || typeof message.hdParts !== 'object') {
+      return {};
+    }
+    const { app } = context;
+    const uploadService = app.service('upload');
+    const urls = {};
+    for (const [partKey, meta] of Object.entries(message.hdParts)) {
+      if (!meta || !meta.fileName) continue;
+      try {
+        const r = await uploadService.get(meta.fileName);
+        if (r && r.url) {
+          urls[partKey] = {
+            url: r.url,
+            fileName: meta.fileName,
+            resolvedTargets: Array.isArray(meta.resolvedTargets) ? meta.resolvedTargets : [partKey],
+            updatedAt: meta.updatedAt || 0,
+          };
+        }
+      } catch (e) {
+        // ignore missing/deleted cached HD part
+      }
+    }
+    return urls;
+  }),
 })
 
 export const modelExternalResolver = resolve({})
@@ -221,7 +248,7 @@ export const modelDataResolver = resolve({
   },
 })
 
-export const modelPublicFields = ['_id', 'isObjGenerated', 'objUrl', 'kicadProjectFiles'];
+export const modelPublicFields = ['_id', 'isObjGenerated', 'objUrl', 'kicadProjectFiles', 'hdPartUrls'];
 
 // Schema for updating existing entries
 export const modelPatchSchema = Type.Partial(modelSchema, {

@@ -24,7 +24,7 @@ const NODE_KIND_TO_TYPE = {
  * fillets/cylinders/organic surfaces smoothly shaded — eliminating the "inflated pillow"
  * artifact caused by averaging normals across sharp shared CAD vertices.
  */
-function computeCreasedNormals(geometry, creaseAngleDeg = 35) {
+export function computeCreasedNormals(geometry, creaseAngleDeg = 35) {
   if (!geometry || !geometry.attributes || !geometry.attributes.position) {
     return geometry;
   }

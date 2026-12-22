@@ -26,12 +26,14 @@ if (THREE.ShaderChunk && THREE.ShaderChunk.clipping_planes_fragment) {
     );
 }
 import { OBJLoader } from 'three/addons/loaders/OBJLoader.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { TrackballControls } from 'three/addons/controls/TrackballControls.js';
 import { TransformControls } from 'three/addons/controls/TransformControls.js';
 
 import { fitCameraToSelection, getSelectedObject } from '@/threejs/cameraUtils'
 import { Importer } from '@/threejs/libs/import/importer';
+import { computeCreasedNormals } from '@/threejs/libs/import/importerglb';
 import { OBJ_COLOR, OBJ_HIGHLIGHTED_COLOR, EDGE_COLOR } from '@/threejs/libs/constants';
 import { getMeshesFromScene } from '@/threejs/libs/utils/sceneutils';
 import { ModelObjectType } from '@/threejs/libs/model/object';
@@ -3600,6 +3602,261 @@ export class Viewer {
     }
 
     return { edges: resultEdges, circles: resultCircles };
+  }
+
+  /**
+   * Hot-swap geometry on a ModelObject3D (and any instanced App::Link sharing its original BufferGeometry)
+   * with a higher-precision HD mesh without reloading the scene or losing camera/selection/clipping state.
+   */
+  _hotSwapModelObjectGeometries(matchNames, hdPrimitives, hdSource = 'server') {
+    if (!this.model || !hdPrimitives || hdPrimitives.length === 0) return 0;
+    const nameSet = new Set(matchNames.filter(Boolean));
+    const allObjs = this.model.GetObjects ? this.model.GetObjects() : [];
+
+    // 1. Find directly matched objects & record their original BufferGeometry UUIDs
+    const matchedObjs = new Set();
+    const sharedGeomUuids = new Set();
+    for (const obj of allObjs) {
+      const rn = obj.GetRealName ? obj.GetRealName() : (obj.realName || '');
+      const nm = obj.GetName ? obj.GetName() : (obj.name || '');
+      if (nameSet.has(rn) || nameSet.has(nm)) {
+        matchedObjs.add(obj);
+        for (const m of (obj.GetMeshes ? obj.GetMeshes() : (obj.meshes || []))) {
+          if (m && m.geometry && m.geometry.uuid) {
+            sharedGeomUuids.add(m.geometry.uuid);
+          }
+        }
+      }
+    }
+
+    // 2. Also include any instanced App::Link objects sharing the exact same original geometry
+    if (sharedGeomUuids.size > 0) {
+      for (const obj of allObjs) {
+        if (matchedObjs.has(obj)) continue;
+        const meshes = obj.GetMeshes ? obj.GetMeshes() : (obj.meshes || []);
+        if (meshes.some(m => m && m.geometry && sharedGeomUuids.has(m.geometry.uuid))) {
+          matchedObjs.add(obj);
+        }
+      }
+    }
+
+    let upgradedCount = 0;
+    for (const obj of matchedObjs) {
+      const wrapper = obj.GetObject3d ? obj.GetObject3d() : obj.object3d;
+      const existingMeshes = obj.GetMeshes ? obj.GetMeshes() : (obj.meshes || []);
+      if (!wrapper || existingMeshes.length === 0) continue;
+
+      if (hdPrimitives.length === 1 && existingMeshes.length === 1) {
+        existingMeshes[0].geometry = hdPrimitives[0].geometry;
+      } else {
+        // Multi-primitive (e.g. per-face colored part): preserve clipping planes, opacity, and selection state
+        const templateMat = Array.isArray(existingMeshes[0].material)
+          ? existingMeshes[0].material[0]
+          : existingMeshes[0].material;
+        const activeClips = templateMat && templateMat.clippingPlanes ? templateMat.clippingPlanes : null;
+        const currentOpacity = obj.opacityLevel !== undefined ? obj.opacityLevel : 1.0;
+
+        for (const oldMesh of existingMeshes) {
+          if (oldMesh.parent) oldMesh.parent.remove(oldMesh);
+        }
+        obj.meshes = [];
+
+        for (const prim of hdPrimitives) {
+          let mat;
+          if (prim.color) {
+            const tr = prim.transparency || 0;
+            const effOpacity = currentOpacity < 0.995 ? currentOpacity : (1.0 - tr);
+            const isTrans = effOpacity < 0.995;
+            mat = new THREE.MeshPhongMaterial({
+              color: prim.color.clone(),
+              transparent: isTrans,
+              opacity: Math.max(0.05, effOpacity),
+              side: isTrans ? THREE.DoubleSide : THREE.FrontSide,
+            });
+          } else if (templateMat) {
+            mat = templateMat.clone();
+          } else {
+            mat = new THREE.MeshPhongMaterial({ color: obj.GetColor ? obj.GetColor() : new THREE.Color(OBJ_COLOR) });
+          }
+          if (activeClips) {
+            mat.clippingPlanes = activeClips;
+            mat.clipShadows = true;
+          }
+          const newMesh = new THREE.Mesh(prim.geometry, mat);
+          newMesh.name = obj.name || 'HD_Part';
+          wrapper.add(newMesh);
+          obj.AddMesh(newMesh);
+        }
+      }
+
+      obj.isHdRefined = true;
+      obj.hdSource = hdSource;
+      upgradedCount++;
+    }
+
+    if (upgradedCount > 0) {
+      if (this.sectionActive) {
+        this.clearSectionCapsAndStencils();
+        this.setSectionAnalysis({});
+      }
+      if (this.notifyVisibilityChange) {
+        this.notifyVisibilityChange(null);
+      }
+    }
+    return upgradedCount;
+  }
+
+  /**
+   * Fetch and hot-swap an on-demand or cached HD part mini-GLB from server.
+   */
+  async applyHdPartFromGlbUrl(glbUrl, requestedRealName = '', hdSource = 'server') {
+    if (!glbUrl || !this.model) return 0;
+    const resp = await fetch(glbUrl);
+    if (!resp.ok) {
+      throw new Error(`Failed to fetch HD GLB: HTTP ${resp.status}`);
+    }
+    const buffer = await resp.arrayBuffer();
+    const loader = new GLTFLoader();
+    const gltf = await new Promise((resolve, reject) => {
+      loader.parse(buffer, '', resolve, reject);
+    });
+    if (!gltf || !gltf.scene) return 0;
+
+    let totalUpgraded = 0;
+    for (const rootNode of (gltf.scene.children || [])) {
+      const extras = rootNode.userData || {};
+      const matchNames = [];
+      if (extras.realName) matchNames.push(extras.realName);
+      if (Array.isArray(extras.aliases)) matchNames.push(...extras.aliases);
+      if (requestedRealName && (gltf.scene.children.length === 1 || matchNames.length === 0)) {
+        matchNames.push(requestedRealName);
+      }
+
+      const hdPrimitives = [];
+      const collect = (node) => {
+        if (node.isMesh && node.geometry) {
+          const creasedGeom = computeCreasedNormals(node.geometry, 35);
+          const srcMat = Array.isArray(node.material) ? node.material[0] : node.material;
+          hdPrimitives.push({
+            geometry: creasedGeom,
+            color: srcMat && srcMat.color ? srcMat.color.clone() : null,
+            transparency: srcMat && typeof srcMat.opacity === 'number' && srcMat.opacity < 0.995 ? (1.0 - srcMat.opacity) : 0,
+          });
+        }
+        for (const ch of (node.children || [])) {
+          collect(ch);
+        }
+      };
+      collect(rootNode);
+
+      if (hdPrimitives.length > 0) {
+        totalUpgraded += this._hotSwapModelObjectGeometries(matchNames, hdPrimitives, hdSource);
+      }
+    }
+    return totalUpgraded;
+  }
+
+  /**
+   * Local browser WASM HD fallback: when the server worker is busy/saturated, tessellate
+   * ONLY the requested single part's .brp locally in a dedicated Web Worker at HD precision.
+   */
+  async applyHdPartFromBrepBuffer(brepArrayBuffer, resolvedTargetName, requestedRealName = '') {
+    if (!brepArrayBuffer || !this.model) return 0;
+    const brepBytes = new Uint8Array(brepArrayBuffer);
+
+    const occtResult = await new Promise((resolve, reject) => {
+      const worker = new Worker('/occt-import-js/dist/occt-import-js-worker.js');
+      const timer = setTimeout(() => {
+        try { worker.terminate(); } catch (_) {}
+        reject(new Error('Local WASM HD refinement timed out'));
+      }, 45000);
+
+      worker.onmessage = (ev) => {
+        clearTimeout(timer);
+        try { worker.terminate(); } catch (_) {}
+        const { result, error } = ev.data || {};
+        if (error) reject(new Error(error));
+        else resolve(result);
+      };
+      worker.onerror = (err) => {
+        clearTimeout(timer);
+        try { worker.terminate(); } catch (_) {}
+        reject(new Error(err?.message || 'WASM worker crashed'));
+      };
+
+      worker.postMessage(
+        {
+          format: 'brep',
+          brepData: brepBytes,
+          params: {
+            linearUnit: 'millimeter',
+            linearDeflectionType: 'absolute_value',
+            linearDeflection: 0.03,
+            angularDeflection: 0.06,
+          },
+          skipCull: true,
+        },
+        [brepBytes.buffer]
+      );
+    });
+
+    if (!occtResult || !Array.isArray(occtResult.meshes) || occtResult.meshes.length === 0) {
+      throw new Error('WASM produced no geometry for part');
+    }
+
+    // Raw .brp has the base shape's Placement baked in, whereas our GLB node wrapper ALSO holds
+    // that Placement; invert baseObj's local matrix so the HD geometry sits in exact local frame.
+    const allObjs = this.model.GetObjects ? this.model.GetObjects() : [];
+    const baseObj = allObjs.find(o => {
+      const rn = o.GetRealName ? o.GetRealName() : (o.realName || '');
+      return rn === resolvedTargetName;
+    });
+    let invLocalMat = null;
+    if (baseObj && baseObj.GetObject3d && baseObj.GetObject3d()) {
+      const w = baseObj.GetObject3d();
+      w.updateMatrix();
+      const det = w.matrix.determinant();
+      if (Math.abs(det) > 1e-9) {
+        const isIdentity = w.position.lengthSq() < 1e-10
+          && Math.abs(w.quaternion.w - 1) < 1e-7
+          && Math.abs(w.scale.x - 1) < 1e-7
+          && Math.abs(w.scale.y - 1) < 1e-7
+          && Math.abs(w.scale.z - 1) < 1e-7;
+        if (!isIdentity) {
+          invLocalMat = w.matrix.clone().invert();
+        }
+      }
+    }
+
+    const hdPrimitives = [];
+    for (const rm of occtResult.meshes) {
+      if (!rm?.attributes?.position || !rm?.index) continue;
+      let pos = rm.attributes.position.array;
+      let idx = rm.index.array;
+      let norm = rm.attributes.normal ? rm.attributes.normal.array : null;
+      if (!(pos instanceof Float32Array)) pos = Float32Array.from(pos);
+      if (!(idx instanceof Uint32Array)) idx = Uint32Array.from(idx);
+      if (norm && !(norm instanceof Float32Array)) norm = Float32Array.from(norm);
+
+      const geom = new THREE.BufferGeometry();
+      geom.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+      geom.setIndex(new THREE.BufferAttribute(idx, 1));
+      let finalGeom = geom;
+      if (norm) {
+        geom.setAttribute('normal', new THREE.Float32BufferAttribute(norm, 3));
+      } else {
+        finalGeom = computeCreasedNormals(geom, 35);
+      }
+      if (invLocalMat) {
+        finalGeom.applyMatrix4(invLocalMat);
+      }
+      finalGeom.computeBoundingBox();
+      finalGeom.computeBoundingSphere();
+      hdPrimitives.push({ geometry: finalGeom, color: null, transparency: 0 });
+    }
+
+    const matchNames = [resolvedTargetName, requestedRealName].filter(Boolean);
+    return this._hotSwapModelObjectGeometries(matchNames, hdPrimitives, 'local-wasm');
   }
 }
 

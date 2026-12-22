@@ -22,6 +22,7 @@ const publishedLocalSignedUrlSecret = 'd4f5g6h7i8j9k0l1m2n3o4p5q6r7s8t9u0v1w2x3y
 
 const customerFileNameRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.([0-9a-z_]+)$/i;
 const generatedObjRegex = /^[0-9a-fA-F]{24}_generated\.(:?OBJ|BREP|FCSTD|STEP|GLB)$/;
+const hdPartRegex = /^[0-9a-fA-F]{24}_hd_[0-9a-fA-F]{16}\.GLB$/;
 const generatedThumbnailRegex = /^[0-9a-fA-F]{24}_thumbnail\.PNG$/;
 const copiedVersionThumbnailRegex = /^[0-9a-fA-F]{24}_[0-9a-fA-F]{24}_versionthumbnail\.PNG$/;
 const exportedFileRegex = /^[0-9a-fA-F]{24}_export\.(?:fcstd|obj|step|stl)$/i;
@@ -30,7 +31,7 @@ const defaultModelThumbnailRegex = /^public\/default-model_thumbnail\.PNG$/;
 
 const isValidFileName = (fileName, isAdmin = false) => {
   const regexes = [
-    customerFileNameRegex, generatedObjRegex, generatedThumbnailRegex, copiedVersionThumbnailRegex, exportedFileRegex
+    customerFileNameRegex, generatedObjRegex, hdPartRegex, generatedThumbnailRegex, copiedVersionThumbnailRegex, exportedFileRegex
   ];
 
   // Allow branding logo and default model thumbnail regex for admin users only

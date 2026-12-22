@@ -223,6 +223,13 @@ SPDX-License-Identifier: AGPL-3.0-or-later
             {{ row.title }}
           </span>
 
+          <!-- HD Refined Badge -->
+          <span
+            v-if="isRowHd(row.uuid)"
+            class="cad-hd-badge flex-shrink-0 mr-1"
+            title="Refinado en HD"
+          >HD</span>
+
           <!-- External Linked File Info Button -->
           <button
             v-if="row.isExternalLink"
@@ -597,6 +604,12 @@ export default {
       }
       return true;
     },
+    isRowHd(uuid) {
+      void this.visibilityVersion;
+      if (!this.model3d) return false;
+      const obj = this.model3d.findObjectByUuid(uuid);
+      return Boolean(obj && obj.isHdRefined);
+    },
     onRowClick(event, row) {
       if (!this.model3d || !this.viewer) return;
       const object3d = this.model3d.findObjectByUuid(row.uuid);
@@ -819,6 +832,19 @@ export default {
   border-radius: 999px;
   background-color: rgb(var(--v-theme-primary));
   color: rgb(var(--v-theme-on-primary));
+  text-shadow: none;
+}
+
+.cad-hd-badge {
+  font-size: 9px;
+  font-weight: 800;
+  line-height: 1;
+  padding: 2px 4px;
+  border-radius: 4px;
+  letter-spacing: 0.03em;
+  background-color: rgba(16, 185, 129, 0.22);
+  color: #10b981;
+  border: 1px solid rgba(16, 185, 129, 0.45);
   text-shadow: none;
 }
 

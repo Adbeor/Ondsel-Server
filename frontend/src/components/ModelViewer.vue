@@ -1039,6 +1039,15 @@ SPDX-License-Identifier: AGPL-3.0-or-later
               @click="exportPart(contextMenu.modelObject)"
             />
 
+            <!-- Refine part / group in HD (server-cached + automatic browser WASM fallback) -->
+            <v-list-item
+              v-if="modelId"
+              :prepend-icon="contextMenu.isHdRefined ? 'mdi-check-decagram' : 'mdi-high-definition-box'"
+              :title="contextMenu.isHdRefined ? 'Refinado en HD (recalcular)' : (isRefiningHd ? 'Refinando en HD...' : 'Refinar en HD')"
+              :disabled="isRefiningHd"
+              @click="refinePartHd(contextMenu.modelObject)"
+            />
+
             <!-- Hide / Show -->
             <v-list-item
               :prepend-icon="contextMenu.isVisible ? 'mdi-eye-off' : 'mdi-eye'"
@@ -1325,12 +1334,22 @@ export default {
       type: Boolean,
       default: false,
     },
+    modelId: {
+      type: String,
+      default: '',
+    },
+    hdPartUrls: {
+      type: Object,
+      default: () => ({}),
+    },
   },
   emits: ['model:loaded', 'object:clicked', 'section:changed', 'measure:changed', 'export:requested', 'load:progress'],
   data: () => ({
     obj: null,
     objUrl: '',
     isLoaded: false,
+    isRefiningHd: false,
+    _appliedHdFiles: {},
     sectionActive: false,
     sectionPanelOpen: false,
     sectionAxis: 'z',
@@ -1374,6 +1393,7 @@ export default {
       selectedCount: 0,
       currentOpacity: 1.0,
       hasIsolatedActive: false,
+      isHdRefined: false,
     },
     partPropertiesDialog: false,
     selectedPartProps: null,
@@ -1430,6 +1450,14 @@ export default {
       handler(val) {
         if (this.viewer && typeof this.viewer.setDarkTheme === 'function') {
           this.viewer.setDarkTheme(val);
+        }
+      }
+    },
+    hdPartUrls: {
+      deep: true,
+      handler(urls) {
+        if (this.isLoaded && urls && Object.keys(urls).length > 0) {
+          this.applyCachedHdParts(urls);
         }
       }
     }
@@ -1595,8 +1623,10 @@ export default {
         () => {
           this.isLoaded = true;
           this._isInitializing = false;
+          this._appliedHdFiles = {};
           this.updateBounds();
           this.$emit('model:loaded', this.viewer);
+          this.applyCachedHdParts(this.hdPartUrls);
         },
         object3d => this.$emit('object:clicked', object3d),
         progress => this.$emit('load:progress', progress)
@@ -2060,10 +2090,12 @@ export default {
         ) : false;
         this.contextMenu.selectedCount = this.viewer && this.viewer.selectedObjs ? this.viewer.selectedObjs.length : 1;
         this.contextMenu.currentOpacity = modelObject.opacityLevel !== undefined ? modelObject.opacityLevel : 1.0;
+        this.contextMenu.isHdRefined = Boolean(modelObject.isHdRefined);
       } else {
         this.contextMenu.targetName = '';
         this.contextMenu.targetType = '';
         this.contextMenu.selectedCount = 0;
+        this.contextMenu.isHdRefined = false;
       }
 
       this.contextMenu.show = true;
@@ -2163,6 +2195,105 @@ export default {
       }
       this.contextMenu.show = false;
       this.$emit('export:requested', modelObject);
+    },
+
+    async applyCachedHdParts(hdPartUrls) {
+      if (!this.viewer || !this.isLoaded || !hdPartUrls || typeof hdPartUrls !== 'object') return;
+      const entries = Object.entries(hdPartUrls);
+      if (entries.length === 0) return;
+
+      // Deduplicate by cached fileName so aliases (e.g. Link001 & Shell) only download once
+      const seenFiles = new Set();
+      const jobs = [];
+      for (const [partKey, meta] of entries) {
+        if (!meta || !meta.url) continue;
+        const fkey = meta.fileName || meta.url;
+        if (seenFiles.has(fkey) || this._appliedHdFiles[fkey]) continue;
+        seenFiles.add(fkey);
+        this._appliedHdFiles[fkey] = true;
+        jobs.push(
+          this.viewer
+            .applyHdPartFromGlbUrl(meta.url, partKey, 'cache')
+            .catch(err => {
+              console.warn(`[ModelViewer] Failed to auto-apply cached HD part ${partKey}:`, err);
+              delete this._appliedHdFiles[fkey];
+            })
+        );
+      }
+      if (jobs.length > 0) {
+        await Promise.all(jobs);
+      }
+    },
+
+    async refinePartHd(modelObject) {
+      if (!this.viewer || !modelObject || !this.modelId || this.isRefiningHd) return;
+      const realName = modelObject.GetRealName ? modelObject.GetRealName() : (modelObject.realName || modelObject.name || '');
+      const displayName = modelObject.name || realName || 'pieza';
+      if (!realName) return;
+
+      this.contextMenu.show = false;
+      this.isRefiningHd = true;
+      this.showSnackbar(`Refinando "${displayName}" en HD...`);
+
+      const apiBase = (import.meta.env.VITE_APP_API_URL || '/').replace(/\/$/, '');
+      const token = (typeof localStorage !== 'undefined' ? localStorage.getItem('feathers-jwt') : '') || '';
+      const headers = { 'Content-Type': 'application/json' };
+      if (token) headers.Authorization = `Bearer ${token}`;
+
+      try {
+        const resp = await fetch(`${apiBase}/models/${this.modelId}/refine-part`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ realName, force: Boolean(modelObject.isHdRefined) }),
+        });
+
+        let data = null;
+        try {
+          data = await resp.json();
+        } catch (_) {
+          data = null;
+        }
+
+        if (resp.ok && data && (data.status === 'cached' || data.status === 'ok') && data.url) {
+          const upgraded = await this.viewer.applyHdPartFromGlbUrl(data.url, realName, data.source || 'server');
+          if (upgraded > 0) {
+            const msg = data.source === 'cache'
+              ? `"${displayName}" cargado en HD (caché del servidor)`
+              : `"${displayName}" refinado en HD y guardado para próximas aperturas`;
+            this.showSnackbar(msg);
+          } else {
+            this.showSnackbar(`No se encontró geometría refinable para "${displayName}"`);
+          }
+          return;
+        }
+
+        // Server busy/saturated or unauthenticated -> automatic local WASM fallback!
+        if (data && data.status === 'server_busy' && data.fallbackMode === 'brep' && data.brepUrl) {
+          this.showSnackbar(`Servidor ocupado — calculando "${displayName}" en HD localmente en tu navegador...`);
+          const brepHeaders = {};
+          if (token) brepHeaders.Authorization = `Bearer ${token}`;
+          const brepResp = await fetch(`${apiBase}${data.brepUrl}`, { headers: brepHeaders });
+          if (!brepResp.ok) {
+            throw new Error(`No se pudo descargar la geometría base (${brepResp.status})`);
+          }
+          const resolvedTarget = brepResp.headers.get('X-Resolved-Target') || realName;
+          const brepBuf = await brepResp.arrayBuffer();
+          const upgraded = await this.viewer.applyHdPartFromBrepBuffer(brepBuf, resolvedTarget, realName);
+          if (upgraded > 0) {
+            this.showSnackbar(`"${displayName}" refinado en HD localmente en tu navegador`);
+          } else {
+            this.showSnackbar(`No se pudo aplicar HD local a "${displayName}"`);
+          }
+          return;
+        }
+
+        throw new Error(data?.error || data?.reason || 'El servidor está ocupado procesando otro modelo');
+      } catch (err) {
+        console.error('[ModelViewer] refinePartHd error:', err);
+        this.showSnackbar(`No se pudo refinar "${displayName}": ${err.message || 'error'}`);
+      } finally {
+        this.isRefiningHd = false;
+      }
     },
 
     copyPartName(modelObject) {
