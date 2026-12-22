@@ -1034,6 +1034,7 @@ export class ImporterFcstd
         };
 
         const finishConversion = () => {
+          try {
             // Container and Assembly object creation
             for (let [objectName, object] of document.objectData) {
               if (object.IsContainerObject()) {
@@ -1090,20 +1091,28 @@ export class ImporterFcstd
                   const target3d = targetModelObj.GetObject3d();
                   target3d.traverse(child => {
                     if (child.isMesh) {
-                      const clonedMesh = child.clone();
+                      let clonedMat = child.material;
                       if (child.material) {
                         if (Array.isArray(child.material)) {
-                          clonedMesh.material = child.material.map(m => m.clone());
+                          clonedMat = child.material.map(m => m.clone());
                           if (effectiveColor) {
-                            clonedMesh.material.forEach(m => m.color.copy(effectiveColor));
+                            clonedMat.forEach(m => m.color.copy(effectiveColor));
                           }
                         } else {
-                          clonedMesh.material = child.material.clone();
+                          clonedMat = child.material.clone();
                           if (effectiveColor) {
-                            clonedMesh.material.color.copy(effectiveColor);
+                            clonedMat.color.copy(effectiveColor);
                           }
                         }
                       }
+                      // Construct Mesh directly instead of child.clone(): Three.js Object3D.copy()
+                      // runs JSON.parse(JSON.stringify(userData)), which crashes on circular userData.modelObject.
+                      const clonedMesh = new THREE.Mesh(child.geometry, clonedMat);
+                      clonedMesh.name = child.name;
+                      clonedMesh.position.copy(child.position);
+                      clonedMesh.quaternion.copy(child.quaternion);
+                      clonedMesh.scale.copy(child.scale);
+                      clonedMesh.visible = child.visible;
                       linkGroup.add(clonedMesh);
                       linkModelObj.AddMesh(clonedMesh);
                     }
@@ -1183,8 +1192,18 @@ export class ImporterFcstd
             }
             Promise.all(imagePromises).then(() => {
               if (telemetry) telemetry.markComplete({ meshesBuilt: freeCadToModelObject.size });
-              onFinish(this.model);
+              try {
+                onFinish(this.model);
+              } catch (finishErr) {
+                console.error('[ImporterFcstd] Error in onFinish callback:', finishErr);
+                if (telemetry) telemetry.markError('render', finishErr);
+              }
             });
+          } catch (err) {
+            console.error('[ImporterFcstd] Error in finishConversion:', err);
+            if (telemetry) telemetry.markError('finish', err);
+            onFinish(this.model);
+          }
         };
 
         if (totalObjects === 0) {
