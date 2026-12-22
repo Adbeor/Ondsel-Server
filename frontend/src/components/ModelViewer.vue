@@ -1606,12 +1606,16 @@ export default {
       this._isInitializing = true;
       this.objUrl = objUrl;
 
-      if (this.viewer && this.viewer.renderer && this.viewer.renderer.domElement) {
+      if (this.viewer) {
         try {
-          if (this.viewport3d && this.viewport3d.contains(this.viewer.renderer.domElement)) {
+          if (this.viewer.renderer && this.viewer.renderer.domElement && this.viewport3d && this.viewport3d.contains(this.viewer.renderer.domElement)) {
             this.viewport3d.removeChild(this.viewer.renderer.domElement);
           }
+          if (typeof this.viewer.destroy === 'function') {
+            this.viewer.destroy();
+          }
         } catch (_) {}
+        this.viewer = null;
       }
 
       this.viewer = new Viewer(

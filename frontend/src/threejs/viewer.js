@@ -357,13 +357,19 @@ export class Viewer {
     };
     window.addEventListener('resize', this.onWindowResizeHandler);
 
-    this.animate()
+    this._isDestroyed = false;
+    this._animFrameId = null;
+    this._boundAnimate = this.animate.bind(this);
+    this.animate();
   }
 
   animate() {
-    requestAnimationFrame( this.animate.bind(this));
+    if (this._isDestroyed) return;
+    this._animFrameId = requestAnimationFrame(this._boundAnimate);
 
-    this.controls.update();
+    if (this.controls) {
+      this.controls.update();
+    }
 
     if (this.measurementTool && (this.measurementTool.isActive || (this.measurementTool.hasVisibleBadges && this.measurementTool.hasVisibleBadges()))) {
       this.measurementTool.update();
@@ -371,7 +377,30 @@ export class Viewer {
 
     this.updatePivotIndicator();
 
-    this.renderer.render(this.scene, this.camera);
+    if (this.renderer && this.scene && this.camera) {
+      this.renderer.render(this.scene, this.camera);
+    }
+  }
+
+  _disposeObject3dResources(root) {
+    if (!root) return;
+    const disposedGeoms = new Set();
+    const disposedMats = new Set();
+    root.traverse((node) => {
+      if (node.geometry && !disposedGeoms.has(node.geometry)) {
+        disposedGeoms.add(node.geometry);
+        try { node.geometry.dispose(); } catch (_) {}
+      }
+      if (node.material) {
+        const mats = Array.isArray(node.material) ? node.material : [node.material];
+        for (const m of mats) {
+          if (m && !disposedMats.has(m)) {
+            disposedMats.add(m);
+            try { m.dispose(); } catch (_) {}
+          }
+        }
+      }
+    });
   }
 
   createLights() {
@@ -384,11 +413,26 @@ export class Viewer {
   loadOBJ() {
     this.objLoader = new OBJLoader();
 
+    // Cancel any in-flight workers from a previous load before starting a new one
+    if (this.importer && this.importer.activeImporter) {
+      try {
+        if (typeof this.importer.activeImporter.ClearContent === 'function') {
+          this.importer.activeImporter.ClearContent();
+        } else if (typeof this.importer.activeImporter.Reset === 'function') {
+          this.importer.activeImporter.Reset();
+        }
+      } catch (_) {}
+    }
+
     if (this.obj) {
       this.scene.remove(this.obj);
+      this._disposeObject3dResources(this.obj);
+      this.obj = null;
     }
     if (this.lineSegments) {
       this.scene.remove(this.lineSegments);
+      this._disposeObject3dResources(this.lineSegments);
+      this.lineSegments = null;
     }
     if (this.customPlaneHelper) {
       this.scene.remove(this.customPlaneHelper);
@@ -2076,6 +2120,20 @@ export class Viewer {
   }
 
   destroy() {
+    this._isDestroyed = true;
+    if (this._animFrameId !== null) {
+      cancelAnimationFrame(this._animFrameId);
+      this._animFrameId = null;
+    }
+    if (this.importer && this.importer.activeImporter) {
+      try {
+        if (typeof this.importer.activeImporter.ClearContent === 'function') {
+          this.importer.activeImporter.ClearContent();
+        } else if (typeof this.importer.activeImporter.Reset === 'function') {
+          this.importer.activeImporter.Reset();
+        }
+      } catch (_) {}
+    }
     this.clearSectionCapsAndStencils();
     this.disposeCustomPlaneHelper();
     if (this.sectionTransformControl) {
@@ -2153,6 +2211,22 @@ export class Viewer {
         this.controls.dispose();
       } catch (_) {}
       this.controls = null;
+    }
+    if (this.obj) {
+      this.scene.remove(this.obj);
+      this._disposeObject3dResources(this.obj);
+      this.obj = null;
+    }
+    if (this.lineSegments) {
+      this.scene.remove(this.lineSegments);
+      this._disposeObject3dResources(this.lineSegments);
+      this.lineSegments = null;
+    }
+    if (this.renderer) {
+      try {
+        this.renderer.dispose();
+      } catch (_) {}
+      this.renderer = null;
     }
   }
 

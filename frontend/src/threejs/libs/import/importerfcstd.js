@@ -1191,6 +1191,17 @@ export class ImporterFcstd
               }
             }
             Promise.all(imagePromises).then(() => {
+              // Free unzipped .FCStd binary buffers (often 100+ MB of raw .brp data) while preserving LinkedFiles()
+              try {
+                if (this.document) {
+                  this.document.files = {};
+                  if (this.document.objectData) {
+                    for (const fcObj of this.document.objectData.values()) {
+                      if (fcObj) fcObj.fileContent = null;
+                    }
+                  }
+                }
+              } catch (_) {}
               if (telemetry) telemetry.markComplete({ meshesBuilt: freeCadToModelObject.size });
               try {
                 onFinish(this.model);
@@ -1509,6 +1520,7 @@ export class ImporterFcstd
             if (hasPerFaceMaterials) {
                 const meshMaterials = [];
                 const localMatMap = new Map();
+                const buckets = []; // per material index: list of [startIdx, countIdx] ranges
 
                 for (let fIdx = 0; fIdx < brepFaces.length; fIdx++) {
                     const face = brepFaces[fIdx];
@@ -1549,11 +1561,12 @@ export class ImporterFcstd
                         localIdx = meshMaterials.length;
                         localMatMap.set(mat, localIdx);
                         meshMaterials.push(mat);
+                        buckets.push([]);
                     }
 
                     const start = face.first * 3;
                     const count = (face.last - face.first + 1) * 3;
-                    geometry.addGroup(start, count, localIdx);
+                    buckets[localIdx].push(start, count);
                 }
 
                 let meshMaterial = null;
@@ -1561,6 +1574,32 @@ export class ImporterFcstd
                     geometry.clearGroups();
                     meshMaterial = meshMaterials[0];
                 } else if (meshMaterials.length > 1) {
+                    // Reorder index buffer into 1 contiguous draw-call group per material
+                    // (collapses thousands of per-face draw calls down to 2-4 draw calls!)
+                    let totalGroupedIndices = 0;
+                    for (const b of buckets) {
+                        for (let j = 1; j < b.length; j += 2) totalGroupedIndices += b[j];
+                    }
+                    const packedIdx = new Uint32Array(totalGroupedIndices);
+                    geometry.clearGroups();
+                    let writeOff = 0;
+                    for (let mIdx = 0; mIdx < buckets.length; mIdx++) {
+                        const b = buckets[mIdx];
+                        const groupStart = writeOff;
+                        for (let j = 0; j < b.length; j += 2) {
+                            const s = b[j];
+                            const c = b[j + 1];
+                            if (s >= 0 && s + c <= idxArray.length) {
+                                packedIdx.set(idxArray.subarray(s, s + c), writeOff);
+                                writeOff += c;
+                            }
+                        }
+                        const groupCount = writeOff - groupStart;
+                        if (groupCount > 0) {
+                            geometry.addGroup(groupStart, groupCount, mIdx);
+                        }
+                    }
+                    geometry.setIndex(new THREE.BufferAttribute(packedIdx, 1));
                     meshMaterial = meshMaterials;
                 }
                 if (meshMaterial) {
