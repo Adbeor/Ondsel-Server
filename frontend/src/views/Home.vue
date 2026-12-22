@@ -100,7 +100,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
       >Open model in {{ siteConfig?.desktopApp?.name }} desktop app</v-tooltip>
     </v-btn> -->
   </v-navigation-drawer>
-  <div v-show="activeViewer === '3d' || !isKicanvasLoaded" class="fill-height w-100">
+  <div v-show="activeViewer === '3d' || !isKicanvasLoaded" class="fill-height w-100" style="position: relative;">
     <ModelViewer ref="modelViewer" @model:loaded="modelLoaded" @object:clicked="objectClicked" @section:changed="val => isSectionActive = val" @measure:changed="val => isMeasureActive = val" @export:requested="openExportModelDialog" @load:progress="onLoadProgress"/>
     <ObjectsListView ref="objectListView" v-model="isTreeOpen" :model="model" @select-given-object="objectSelected" />
   </div>
