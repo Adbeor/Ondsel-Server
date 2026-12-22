@@ -6,10 +6,12 @@ import { ImporterBrep } from '@/threejs/libs/import/importerbrep';
 import { ImporterObj } from '@/threejs/libs/import/importerobj';
 import { ImporterFcstd } from '@/threejs/libs/import/importerfcstd';
 import { ImporterStep } from '@/threejs/libs/import/importerstep';
+import { ImporterGlb } from '@/threejs/libs/import/importerglb';
 
 export class Importer {
   constructor() {
     this.importers = [
+      new ImporterGlb(),
       new ImporterBrep(),
       new ImporterObj(),
       new ImporterFcstd(),
