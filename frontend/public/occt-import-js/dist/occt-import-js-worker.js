@@ -31,6 +31,10 @@ function cullDegenerateFaces(mesh) {
 	let pos = mesh.attributes.position.array;
 	let idx = mesh.index.array;
 	if (!pos || !idx || idx.length === 0 || mesh.brep_faces.length === 0) return false;
+	if (idx.length > 150000) {
+		mesh.isCulled = true;
+		return false;
+	}
 
 	let minX = Infinity, minY = Infinity, minZ = Infinity;
 	let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
@@ -148,6 +152,11 @@ onmessage = async function (ev)
 					}
 				}
 			}
+		} else if (ev.data.format === 'step' && typeof occt.ReadStepFile === 'function') {
+			result = occt.ReadStepFile (ev.data.buffer, ev.data.params);
+			if (!result || !result.meshes || result.meshes.length === 0) {
+				result = occt.ReadStepFile (ev.data.buffer, null);
+			}
 		} else if (typeof occt.ReadFile === 'function') {
 			result = occt.ReadFile (ev.data.format, ev.data.buffer, ev.data.params);
 			if (!result || !result.meshes || result.meshes.length === 0) {
@@ -165,7 +174,8 @@ onmessage = async function (ev)
 			}
 		}
 
-		const transfers = [];
+		const transferSet = new Set();
+		const skipCull = !!ev.data.skipCull;
 		if (result && result.meshes) {
 			for (const mesh of result.meshes) {
 				if (mesh.attributes && mesh.attributes.position && mesh.index) {
@@ -183,21 +193,26 @@ onmessage = async function (ev)
 						mesh.attributes.normal.array = normArray;
 					}
 
-					cullDegenerateFaces(mesh);
+					if (skipCull) {
+						mesh.isCulled = true;
+					} else {
+						cullDegenerateFaces(mesh);
+					}
 				}
 
 				if (mesh.attributes && mesh.attributes.position && mesh.attributes.position.array && (mesh.attributes.position.array.buffer instanceof ArrayBuffer)) {
-					transfers.push(mesh.attributes.position.array.buffer);
+					transferSet.add(mesh.attributes.position.array.buffer);
 				}
 				if (mesh.attributes && mesh.attributes.normal && mesh.attributes.normal.array && (mesh.attributes.normal.array.buffer instanceof ArrayBuffer)) {
-					transfers.push(mesh.attributes.normal.array.buffer);
+					transferSet.add(mesh.attributes.normal.array.buffer);
 				}
 				if (mesh.index && mesh.index.array && (mesh.index.array.buffer instanceof ArrayBuffer)) {
-					transfers.push(mesh.index.array.buffer);
+					transferSet.add(mesh.index.array.buffer);
 				}
 			}
 		}
 
+		const transfers = Array.from(transferSet);
 		if (transfers.length > 0) {
 			postMessage ({ id: ev.data.id, result: result }, transfers);
 		} else {
