@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2024 Ondsel <development@ondsel.com>
+// SPDX-FileCopyrightText: 2026 Amritpal Singh <amrit3701@gmail.com>
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
@@ -19,14 +20,16 @@ export function readShapeAppearance(buffer) {
     for (let i = 0; i < count; i++) {
       const offset = 4 + i * 24;
 
+      const ambientColor = dataView.getUint32(offset, true);
+      const diffuseColor = dataView.getUint32(offset + 4, true);
+      const specularColor = dataView.getUint32(offset + 8, true);
+      const emissiveColor = dataView.getUint32(offset + 12, true);
+
       // Color components are packed as little-endian uint32: [A, B, G, R]
-      // Byte layout: +0=A, +1=B, +2=G, +3=R
-      const diffA = buffer[offset + 4] / 255;
       const diffB = buffer[offset + 5] / 255;
       const diffG = buffer[offset + 6] / 255;
       const diffR = buffer[offset + 7] / 255;
 
-      const specA = buffer[offset + 8] / 255;
       const specB = buffer[offset + 9] / 255;
       const specG = buffer[offset + 10] / 255;
       const specR = buffer[offset + 11] / 255;
@@ -35,8 +38,11 @@ export function readShapeAppearance(buffer) {
       const transparency = dataView.getFloat32(offset + 20, true);
 
       appearances.push({
+        ambientColor,
+        diffuseColor,
+        specularColor,
+        emissiveColor,
         diffuseRgb: [diffR, diffG, diffB],
-        diffuseColor: [diffR, diffG, diffB, diffA],
         specularRgb: [specR, specG, specB],
         shininess: Number.isFinite(shininess) ? Math.max(0, Math.min(1, shininess)) : 0.2,
         transparency: Number.isFinite(transparency) ? Math.max(0, Math.min(1, transparency)) : 0.0
@@ -50,15 +56,15 @@ export function readShapeAppearance(buffer) {
   const numEntries = Math.floor(buffer.length / entrySize);
   for (let i = 0; i < numEntries; i++) {
     const offset = i * entrySize;
-    const diffA = buffer[offset + 4] !== undefined ? buffer[offset + 4] / 255 : 1.0;
+    const diffuseColor = dataView.getUint32(offset + 4, true);
     const diffB = buffer[offset + 5] !== undefined ? buffer[offset + 5] / 255 : 0.8;
     const diffG = buffer[offset + 6] !== undefined ? buffer[offset + 6] / 255 : 0.8;
     const diffR = buffer[offset + 7] !== undefined ? buffer[offset + 7] / 255 : 0.8;
     const shininess = dataView.getFloat32(offset + 16, true);
     const transparency = dataView.getFloat32(offset + 20, true);
     appearances.push({
+      diffuseColor,
       diffuseRgb: [diffR, diffG, diffB],
-      diffuseColor: [diffR, diffG, diffB, diffA],
       shininess: Number.isFinite(shininess) ? Math.max(0, Math.min(1, shininess)) : 0.2,
       transparency: Number.isFinite(transparency) ? Math.max(0, Math.min(1, transparency)) : 0.0
     });
@@ -66,6 +72,20 @@ export function readShapeAppearance(buffer) {
   return appearances;
 }
 
+export function readColorList(buffer) {
+  const colors = [];
+  if (!buffer || buffer.length < 4) {
+    return colors;
+  }
+  const view = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+  const count = view.getUint32(0, true);
+  let offset = 4;
+  for (let i = 0; i < count && offset + 4 <= buffer.length; i++) {
+    colors.push(view.getUint32(offset, true));
+    offset += 4;
+  }
+  return colors;
+}
 export function intToRgba(colorInt) {
   const r = ((colorInt >>> 24) & 0xFF) / 255;
   const g = ((colorInt >>> 16) & 0xFF) / 255;
@@ -588,4 +608,53 @@ export function healMeshHoles(posArray, idxArray, normArray = null) {
     normals: normOut ? new Float32Array(normOut) : null,
     isHealed: true
   };
+}
+
+export function linearRgbToColor(rgb) {
+  return new THREE.Color().setRGB(rgb[0], rgb[1], rgb[2]);
+}
+
+// faceColors: [{color, transparency}] per b-rep face, in the order of brepFaces
+// (occt-import-js triangle ranges). Any mismatch gives one material in `color`.
+export function buildMesh(geometry, brepFaces, faceColors, color) {
+  if (!faceColors || !brepFaces || brepFaces.length !== faceColors.length) {
+    return new THREE.Mesh(geometry, new THREE.MeshPhongMaterial({color: color}));
+  }
+
+  const materials = [];
+  const materialIndexByKey = new Map();
+  let groupStart = 0;
+  let groupCount = 0;
+  let groupIndex = -1;
+  for (let i = 0; i < brepFaces.length; i++) {
+    const entry = faceColors[i];
+    const key = entry.color.getHex() + ':' + entry.transparency;
+    let materialIndex = materialIndexByKey.get(key);
+    if (materialIndex === undefined) {
+      materialIndex = materials.length;
+      const material = new THREE.MeshPhongMaterial({color: entry.color});
+      if (entry.transparency > 0) {
+        material.transparent = true;
+        material.opacity = 1 - entry.transparency;
+      }
+      materials.push(material);
+      materialIndexByKey.set(key, materialIndex);
+    }
+    const start = brepFaces[i].first * 3;
+    const count = (brepFaces[i].last - brepFaces[i].first + 1) * 3;
+    if (materialIndex === groupIndex && start === groupStart + groupCount) {
+      groupCount += count;
+      continue;
+    }
+    if (groupIndex !== -1) {
+      geometry.addGroup(groupStart, groupCount, groupIndex);
+    }
+    groupStart = start;
+    groupCount = count;
+    groupIndex = materialIndex;
+  }
+  if (groupIndex !== -1) {
+    geometry.addGroup(groupStart, groupCount, groupIndex);
+  }
+  return new THREE.Mesh(geometry, materials);
 }

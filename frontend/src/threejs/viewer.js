@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2024 Ondsel <development@ondsel.com>
+// SPDX-FileCopyrightText: 2026 Amritpal Singh <amrit3701@gmail.com>
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
@@ -32,7 +33,8 @@ import { TransformControls } from 'three/addons/controls/TransformControls.js';
 import { fitCameraToSelection, getSelectedObject } from '@/threejs/cameraUtils'
 import { Importer } from '@/threejs/libs/import/importer';
 import { OBJ_COLOR, OBJ_HIGHLIGHTED_COLOR, EDGE_COLOR } from '@/threejs/libs/constants';
-import { getObject3dFromScene } from '@/threejs/libs/utils/sceneutils';
+import { getObject3dFromScene, getMeshesFromScene } from '@/threejs/libs/utils/sceneutils';
+import { ModelObjectType } from '@/threejs/libs/model/object';
 import { MeasurementTool, fitCircle2D, getOrthonormalBasis } from '@/threejs/measurementTool';
 
 
@@ -157,6 +159,7 @@ void main() {
 
   vec3 col = mix(uBgColor, uLineColor, clamp(finalLine, 0.0, 1.0));
   gl_FragColor = vec4(col, 1.0);
+  #include <colorspace_fragment>
 }
 `;
 
@@ -370,9 +373,9 @@ export class Viewer {
   }
 
   createLights() {
-    const ambientLight = new THREE.AmbientLight(0xcccccc, 0.2);
+    const ambientLight = new THREE.AmbientLight(0xcccccc, 0.2 * Math.PI);
     this.scene.add(ambientLight);
-    const pointLight = new THREE.PointLight(0xffffff, 0.8);
+    const pointLight = new THREE.PointLight(0xffffff, 0.8 * Math.PI, 0, 0);
     this.camera.add(pointLight);
   }
 
@@ -593,6 +596,7 @@ export class Viewer {
       this.controls.enableDamping = true;
       this.controls.dampingFactor = 0.08;
       this.controls.screenSpacePanning = true;
+      this.controls.zoomToCursor = true;
       this.controls.target.copy(prevTarget);
       this.controls.update();
     }

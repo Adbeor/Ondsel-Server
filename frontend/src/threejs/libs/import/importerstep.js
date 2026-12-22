@@ -6,7 +6,7 @@
 import * as THREE from 'three';
 import occtimportjs from 'occt-import-js';
 import { OBJ_COLOR } from '@/threejs/libs/constants';
-import { cullDegenerateFaces } from './utils.js';
+import { cullDegenerateFaces, buildMesh, linearRgbToColor } from './utils.js';
 import { Model } from '@/threejs/libs/model/model';
 import { ModelObject3D, ModelObjectType } from '@/threejs/libs/model/object';
 import { createLoadTelemetry } from '@/utils/viewerTelemetry';
@@ -104,10 +104,20 @@ export class ImporterStep {
         object3d.SetName(resultMesh.name);
         object3d.SetRealName(resultMesh.name);
       }
+      // occt-import-js returns linear RGB; linearRgbToColor handles Three.js color space
       if (resultMesh.color) {
-        object3d.SetColor(new THREE.Color(resultMesh.color[0], resultMesh.color[1], resultMesh.color[2]));
+        object3d.SetColor(linearRgbToColor(resultMesh.color));
       } else {
         object3d.SetColor(new THREE.Color(OBJ_COLOR));
+      }
+
+      let faceColors = null;
+      const brepFaces = resultMesh.brep_faces || [];
+      if (brepFaces.length > 0 && brepFaces.every(face => face.color)) {
+        faceColors = brepFaces.map(face => ({ color: linearRgbToColor(face.color), transparency: 0 }));
+        if (!resultMesh.color) {
+          object3d.SetColor(faceColors[0].color);
+        }
       }
 
       const mainObject = new THREE.Object3D();
@@ -135,8 +145,7 @@ export class ImporterStep {
       }
       geometry.setIndex(new THREE.BufferAttribute(idxArray, 1));
 
-      const material = new THREE.MeshPhongMaterial({ color: object3d.GetColor() });
-      const mesh = new THREE.Mesh(geometry, material);
+      const mesh = buildMesh(geometry, brepFaces, faceColors, object3d.GetColor());
       mainObject.add(mesh);
       object3d.AddMesh(mesh);
       object3d.SetObject3d(mainObject);
@@ -174,7 +183,9 @@ export class ImporterStep {
               const clonedThree = meshObj.GetObject3d().clone(true);
               clonedThree.traverse(ch => {
                 if (ch.isMesh && ch.material) {
-                  ch.material = ch.material.clone();
+                  ch.material = Array.isArray(ch.material)
+                    ? ch.material.map(m => m.clone())
+                    : ch.material.clone();
                   cloneObj.AddMesh(ch);
                 }
               });
@@ -318,5 +329,35 @@ export class ImporterStep {
         if (telemetry) telemetry.markError('main_thread', err);
         onFinish(this.model);
       });
+  }
+
+  AddNode(parentObj, node) {
+    // A leaf node with one mesh is that mesh object; anything else becomes a group
+    let nodeObj;
+    if (node.children.length === 0 && node.meshes.length === 1) {
+      nodeObj = this.model.GetObjects()[node.meshes[0]];
+    } else {
+      nodeObj = new ModelObject3D();
+      nodeObj.SetType(ModelObjectType.Group);
+      nodeObj.SetName(node.name);
+      nodeObj.SetRealName(node.name);
+      nodeObj.SetObject3d(new THREE.Group());
+      this.model.AddObject(nodeObj);
+      for (let meshIndex of node.meshes) {
+        this.AttachNode(nodeObj, this.model.GetObjects()[meshIndex]);
+      }
+      for (let child of node.children) {
+        this.AddNode(nodeObj, child);
+      }
+    }
+    if (parentObj) {
+      this.AttachNode(parentObj, nodeObj);
+    }
+  }
+
+  AttachNode(parentObj, childObj) {
+    parentObj.AddChildren(childObj);
+    parentObj.GetObject3d().add(childObj.GetObject3d());
+    childObj.SetParent(parentObj);
   }
 }

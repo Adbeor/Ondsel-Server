@@ -15,8 +15,12 @@ import { BadRequest } from '@feathersjs/errors'
 import dauria from 'dauria'
 import crypto from 'crypto'
 import { isSiteAdministrator } from '../hooks/administration.js'
+import { logger } from '../../logger.js'
 
-const customerFileNameRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.([0-9a-z]+)$/i;
+// Formerly shipped in env.example; it is public, so it must never be used as a signing key.
+const publishedLocalSignedUrlSecret = 'd4f5g6h7i8j9k0l1m2n3o4p5q6r7s8t9u0v1w2x3y4z5a6b7c8d9e0f1';
+
+const customerFileNameRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.([0-9a-z_]+)$/i;
 const generatedObjRegex = /^[0-9a-fA-F]{24}_generated\.(:?OBJ|BREP|FCSTD)$/;
 const generatedThumbnailRegex = /^[0-9a-fA-F]{24}_thumbnail\.PNG$/;
 const copiedVersionThumbnailRegex = /^[0-9a-fA-F]{24}_[0-9a-fA-F]{24}_versionthumbnail\.PNG$/;
@@ -37,6 +41,29 @@ const isValidFileName = (fileName, isAdmin = false) => {
   return regexes.some(regex => regex.test(fileName))
 }
 
+// Resolves `fileName` inside the `root` directory. Returns null if the result would escape `root`
+// (e.g. via `../` segments or an absolute path), so client-supplied names can't reach other files.
+// See GHSA-c92p-76pm-5vfq for details.
+export const resolveInsideDirectory = (root, fileName) => {
+  if (typeof fileName !== 'string' || fileName.length === 0 || fileName.includes('\0')) {
+    return null;
+  }
+  const resolvedRoot = path.resolve(root);
+  const filePath = path.resolve(resolvedRoot, fileName);
+  if (!filePath.startsWith(resolvedRoot + path.sep)) {
+    return null;
+  }
+  return filePath;
+}
+
+// True if `fileName` resolves inside uploads/public/, whose files are served without a signed URL.
+// Tests the resolved path, not the name, so `public/../x` is not treated as public.
+// See GHSA-m2v7-275j-qw5m for details.
+export const isPublicUploadFile = (fileName) => {
+  const filePath = resolveInsideDirectory('uploads', fileName);
+  return filePath !== null && filePath.startsWith(path.resolve('uploads', 'public') + path.sep);
+}
+
 class UploadService {
   constructor(options, blobService, s3Client) {
     this.options = options;
@@ -44,11 +71,20 @@ class UploadService {
     this.s3Client = s3Client;
     this.useS3 = options.app.get('useS3'); // Flag to toggle S3 usage
     this.appUrl = options.app.get('backendUrl').replace(/\/$/, '');
-    this.localSignedUrlSecret = options.app.get('localSignedUrlSecret') || crypto.randomBytes(32).toString('hex');
+    let localSignedUrlSecret = options.app.get('localSignedUrlSecret');
+    if (localSignedUrlSecret === publishedLocalSignedUrlSecret) {
+      logger.warn('LOCAL_SIGNED_URL_SECRET is the published example value; ignoring it and using a random secret. Set a unique value.');
+      localSignedUrlSecret = undefined;
+    }
+    this.localSignedUrlSecret = localSignedUrlSecret || crypto.randomBytes(32).toString('hex');
   }
 
   getLocalFilePath(fileName) {
-    return path.join(path.resolve('uploads'), fileName);
+    const filePath = resolveInsideDirectory('uploads', fileName);
+    if (!filePath) {
+      throw new BadRequest('Invalid file name!');
+    }
+    return filePath;
   }
 
   getPublicUrl(fileName, bucket) {

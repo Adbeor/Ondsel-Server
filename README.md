@@ -1,5 +1,6 @@
 <!--
 SPDX-FileCopyrightText: 2024 Ondsel <development@ondsel.com>
+SPDX-FileCopyrightText: 2026 Amritpal Singh <amrit3701@gmail.com>
 
 SPDX-License-Identifier: AGPL-3.0-or-later
 -->
@@ -44,13 +45,20 @@ cp env.example .env
 cp env.with-aws.example .env
 ```
 
+Then set `FEATHERS_SECRET` in `.env` to a random value. It signs every login token,
+so anyone who knows it can sign in as any user, and the backend refuses to start without it:
+
+```bash
+openssl rand -base64 48
+```
+
 #### Start the server
 
 ```bash
 # With analytics (recommended):
 docker-compose --profile matomo-enabled up --build -d
 
-# Without analytics:
+# Without analytics (with VITE_MATOMO_URL empty in .env):
 docker-compose up --build -d
 
 # Rebuild the frontend on env change:
@@ -74,6 +82,8 @@ docker-compose -f docker-compose.dev.yml restart backend
 
 That's it! The application should now be running at <http://localhost:3000>
 
+The first start also downloads the KiCad 3D model library (about 5 GB) before the worker comes up. The comments in `env.example` explain how to turn it off.
+
 #### Default Credentials
 
 ##### Matomo Analytics
@@ -87,13 +97,13 @@ That's it! The application should now be running at <http://localhost:3000>
 
 - URL: <http://localhost:3000>
 - Email: <admin@local.test>
-- Password: <admin@local.test>
+- Password: the value of `DEFAULT_ADMIN_PASSWORD`, or if that is unset, a random password printed once in the backend log when the admin user is created (`docker compose logs backend | grep "generated password"`)
 
 ##### Keycloak (local OIDC)
 
 - URL: <http://localhost:8090>
 - Admin username: admin
-- Admin password: <admin@local.test>
+- Admin password: the value of `KEYCLOAK_ADMIN_PASSWORD`, which must be set: Keycloak will not start without it
 - Test user email: <admin@local.test>
 - Test user password: <admin@local.test>
 
@@ -154,6 +164,7 @@ npm run dev -- --host 0.0.0.0
 
 - Go to the `backend` directory
 - Rename `env.example` or `env.with-aws.example` (for using AWS S3 for storage) to `.env` (Or export variables)
+- Set `FEATHERS_SECRET` in `.env` to a random value (`openssl rand -base64 48`); the backend refuses to start without it
 - Install backend dependencies `npm ci`
 - Run the required migrations (see below)
 - Finally, run server `npm run dev`
@@ -172,7 +183,7 @@ When running the backend for the first time, you need to run migrations to set u
 ```bash
 npm run migration addInitialTosPp                # Creates placeholder Terms of Service and Privacy Policy
 npm run migration createDefaultSiteConfig        # Creates default site configuration for branding
-npm run migration addDefaultAdminUser            # Creates admin user (email: admin@local.test, password: admin@local.test)
+npm run migration addDefaultAdminUser            # Creates admin user (email: admin@local.test, password: DEFAULT_ADMIN_PASSWORD or a random one, printed)
 npm run migration createDefaultPublisherEntries  # Creates publisher entries for software releases page
 ```
 
@@ -209,6 +220,7 @@ Additional documentation is available in the [`docs/`](docs/) directory:
 - **[Admin Panel Guide](docs/admin-panel.md)** - Configure branding, OAuth, software releases, and user management
 - **[TrueNAS Installation](docs/lens-truenas-app.md)** - Install Lens on TrueNAS SCALE
 - **[Migration Guide](docs/migration.md)** - Upgrade existing deployments to latest version
+- **[KiCad Support](docs/kicad.md)** - Upload KiCad boards and view them in 3D and KiCanvas
 - **[Workflows](docs/workflows.md)** - Platform workflows including signup, organizations, workspaces, file uploads, and model sharing
 - **[Macro Examples](docs/macro-examples.md)** - Placeholder syntax and ready-to-run macro examples for users
 - **[Services](docs/services.md)** - Backend services documentation

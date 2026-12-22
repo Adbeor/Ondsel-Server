@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2024 Ondsel <development@ondsel.com>
+// SPDX-FileCopyrightText: 2026 Amritpal Singh <amrit3701@gmail.com>
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
@@ -9,7 +10,7 @@ import {ModelObject3D, ModelObjectType} from '../model/object.js';
 import { GetFileExtension } from '../utils/fileutils.js';
 import { ArrayBufferToUtf8String } from '../utils/bufferutils.js';
 import { Property, PropertyGroup, PropertyType } from '../model/property.js';
-import { readShapeAppearance, intToRgba, cullDegenerateFaces } from './utils.js';
+import { readShapeAppearance, readColorList, intToRgba, cullDegenerateFaces, buildMesh } from './utils.js';
 import { createLoadTelemetry } from '@/utils/viewerTelemetry';
 
 import * as fflate from 'fflate';
@@ -31,6 +32,7 @@ class FreeCadObject
         this.shapeName = null;
         this.isVisible = false;
         this.color = null;
+        this.faceColors = null;
         this.fileName = null;
         this.fileContent = null;
         this.inLinkCount = 0;
@@ -140,6 +142,9 @@ class FreeCadDocument
         this.objectNames = [];
         this.objectData = new Map ();
         this.documentXml = null;
+        this.linkTargets = new Map ();
+        this.groups = new Map ();
+        this.appearances = new Map ();
     }
 
     Init (fileContent)
@@ -224,16 +229,16 @@ class FreeCadDocument
         let objectElements = objectsElement.getElementsByTagName('Object');
         for (let objectElement of objectElements) {
           let objectName = objectElement.getAttribute('name');
-          if (!linkedObjectsName.includes(objectName)) {
-            continue;
-          }
           let properties = objectElement.getElementsByTagName('Property');
           for (let propertyElement of properties) {
             let name = propertyElement.getAttribute('name');
-            if (name === 'LinkedObject') {
+            if (name === 'LinkedObject' && linkedObjectsName.includes(objectName)) {
               let xLinkElement = propertyElement.getElementsByTagName('XLink')[0];
               let fileName = xLinkElement.getAttribute('file');
               linkedFiles[objectName] = fileName;
+            } else if (name === 'SourceFile') {
+              // set by the KiCad converter on components placed from project-folder models
+              linkedFiles[objectName] = propertyElement.getElementsByTagName('String')[0].getAttribute('value');
             }
           }
         }
@@ -304,6 +309,7 @@ class FreeCadDocument
             let objectElements = objectDataElement.getElementsByTagName ('Object');
             for (let objectElement of objectElements) {
                 let name = objectElement.getAttribute ('name');
+                this.ReadLinkStructure (name, objectElement);
                 if (!this.objectData.has (name)) {
                     continue;
                 }
@@ -426,6 +432,100 @@ class FreeCadDocument
         return true;
     }
 
+    ReadLinkStructure (name, objectElement)
+    {
+        let propertyElements = objectElement.getElementsByTagName ('Property');
+        for (let propertyElement of propertyElements) {
+            let propertyName = propertyElement.getAttribute ('name');
+            let propertyType = propertyElement.getAttribute ('type');
+            if (propertyName === 'LinkedObject' && propertyType === 'App::PropertyXLink') {
+                let file = this.GetFirstChildValue (propertyElement, 'XLink', 'file');
+                let target = this.GetFirstChildValue (propertyElement, 'XLink', 'name');
+                if (target && !file) {
+                    this.linkTargets.set (name, target);
+                }
+            } else if (propertyName === 'Group' && propertyType === 'App::PropertyLinkList') {
+                let members = [];
+                for (let linkElement of propertyElement.getElementsByTagName ('Link')) {
+                    members.push (linkElement.getAttribute ('value'));
+                }
+                this.groups.set (name, members);
+            }
+        }
+    }
+
+    ReadAppearance (viewProviderElement)
+    {
+        let faceColors = [];
+        let propertyElements = viewProviderElement.getElementsByTagName ('Property');
+        for (let propertyElement of propertyElements) {
+            let propertyName = propertyElement.getAttribute ('name');
+            if (propertyName === 'ShapeAppearance') {
+                let file = this.GetFirstChildValue (propertyElement, 'MaterialList', 'file');
+                if (!file || !this.HasFile (file)) {
+                    continue;
+                }
+                faceColors = readShapeAppearance (this.files[file]).map (material => ({
+                    color : new THREE.Color().setRGB(...intToRgba(material.diffuseColor).slice(0, 3), THREE.SRGBColorSpace),
+                    transparency : material.transparency
+                }));
+            } else if (propertyName === 'DiffuseColor' && faceColors.length === 0) {
+                let file = this.GetFirstChildValue (propertyElement, 'ColorList', 'file');
+                if (!file || !this.HasFile (file)) {
+                    continue;
+                }
+                faceColors = readColorList (this.files[file]).map (packed => ({
+                    color : new THREE.Color().setRGB(...intToRgba(packed).slice(0, 3), THREE.SRGBColorSpace),
+                    transparency : 0
+                }));
+            }
+        }
+        return faceColors;
+    }
+
+    ResolveLinkTargets (name, seen)
+    {
+        if (seen.has (name)) {
+            return [];
+        }
+        seen.add (name);
+        if (this.linkTargets.has (name)) {
+            return this.ResolveLinkTargets (this.linkTargets.get (name), seen);
+        }
+        if (this.groups.has (name)) {
+            let targets = [];
+            for (let member of this.groups.get (name)) {
+                targets.push (...this.ResolveLinkTargets (member, seen));
+            }
+            return targets;
+        }
+        return [name];
+    }
+
+    ResolveAppearance (name)
+    {
+        let own = this.appearances.get (name);
+        if (own) {
+            return own;
+        }
+        if (!this.linkTargets.has (name) && !this.groups.has (name)) {
+            return null;
+        }
+        let faceColors = [];
+        for (let target of this.ResolveLinkTargets (name, new Set ())) {
+            let list = this.appearances.get (target);
+            if (!list) {
+                return null;
+            }
+            if (list.length === 1 && faceColors.length + list.length > 1) {
+                // one-entry member cannot be expanded without its face count
+                return [list[0]];
+            }
+            faceColors.push (...list);
+        }
+        return faceColors.length > 0 ? faceColors : null;
+    }
+
     LoadGuiDocumentXml ()
     {
         let documentXml = this.GetXMLContent ('GuiDocument.xml');
@@ -441,7 +541,7 @@ class FreeCadDocument
                     let colorString = this.GetFirstChildValue (propertyElement, 'PropertyColor', 'value');
                     if (colorString) {
                         let colorInt = parseInt (colorString, 10);
-                        target.shapeColor = new THREE.Color(...intToRgba(colorInt));
+                        target.shapeColor = new THREE.Color().setRGB(...intToRgba(colorInt).slice(0, 3), THREE.SRGBColorSpace);
                     }
                 } else if (propertyName === 'Transparency') {
                     let transVal = this.GetFirstChildValue (propertyElement, 'Integer', 'value');
@@ -465,7 +565,7 @@ class FreeCadDocument
                         if (materialList.length > 0) {
                             target.materialList = materialList;
                             if (materialList[0].diffuseRgb) {
-                                target.shapeAppearanceColor = new THREE.Color (...materialList[0].diffuseRgb);
+                                target.shapeAppearanceColor = new THREE.Color().setRGB(...materialList[0].diffuseRgb, THREE.SRGBColorSpace);
                             }
                             if (materialList[0].transparency > 0 && target.transparency === 0) {
                                 target.transparency = materialList[0].transparency;
@@ -476,7 +576,7 @@ class FreeCadDocument
                     let colorString = this.GetFirstChildValue (propertyElement, 'PropertyMaterial', 'diffuseColor');
                     if (colorString) {
                         const colorInt = parseInt (colorString, 10);
-                        target.shapeMaterialColor = new THREE.Color (...intToRgba (colorInt));
+                        target.shapeMaterialColor = new THREE.Color().setRGB(...intToRgba(colorInt).slice(0, 3), THREE.SRGBColorSpace);
                     }
                     let transString = this.GetFirstChildValue (propertyElement, 'PropertyMaterial', 'transparency');
                     if (transString && target.transparency === 0) {
@@ -494,6 +594,17 @@ class FreeCadDocument
         for (let vp of viewProviderElements) {
             const vpName = vp.getAttribute('name');
             if (vpName) vpByName.set(vpName, vp);
+        }
+
+        for (let viewProviderElement of viewProviderElements) {
+            let name = viewProviderElement.getAttribute ('name');
+            if (name === null) {
+                continue;
+            }
+            let faceColors = this.ReadAppearance (viewProviderElement);
+            if (faceColors.length > 0) {
+                this.appearances.set (name, faceColors);
+            }
         }
 
         for (let viewProviderElement of viewProviderElements) {
@@ -566,6 +677,17 @@ class FreeCadDocument
                 if (!object.IsLinkObject() || object.overrideMaterial) {
                     object.color = object.shapeMaterialColor;
                 }
+            }
+        }
+
+        for (let [name, object] of this.objectData) {
+            let appearance = this.ResolveAppearance (name);
+            if (appearance === null) {
+                continue;
+            }
+            object.faceColors = appearance.length > 1 ? appearance : null;
+            if (object.color === null) {
+                object.color = appearance[0].color;
             }
         }
 
@@ -1345,7 +1467,7 @@ export class ImporterFcstd
             if (!(idxArray instanceof Uint32Array)) idxArray = Uint32Array.from(idxArray);
             if (normArray && !(normArray instanceof Float32Array)) normArray = Float32Array.from(normArray);
 
-            if (!resultMesh.isCulled) {
+            if (!resultMesh.isCulled && idxArray.length <= 150000) {
                 cullDegenerateFaces(resultMesh);
                 posArray = resultMesh.attributes.position.array;
                 idxArray = resultMesh.index.array;
@@ -1364,8 +1486,7 @@ export class ImporterFcstd
                                         brepFaces &&
                                         brepFaces.length > 0;
 
-            let meshMaterial = null;
-
+            let mesh = null;
             if (hasPerFaceMaterials) {
                 const meshMaterials = [];
                 const localMatMap = new Map();
@@ -1381,9 +1502,10 @@ export class ImporterFcstd
 
                     let r, g, b, trans, shininess, specular;
                     if (matData) {
-                        r = matData.diffuseRgb[0];
-                        g = matData.diffuseRgb[1];
-                        b = matData.diffuseRgb[2];
+                        const srgb = new THREE.Color().setRGB(...matData.diffuseRgb, THREE.SRGBColorSpace);
+                        r = srgb.r;
+                        g = srgb.g;
+                        b = srgb.b;
                         trans = matData.transparency > 0 ? matData.transparency : (object.transparency || 0);
                         shininess = matData.shininess;
                         specular = matData.specularRgb;
@@ -1415,22 +1537,26 @@ export class ImporterFcstd
                     geometry.addGroup(start, count, localIdx);
                 }
 
-
+                let meshMaterial = null;
                 if (meshMaterials.length === 1) {
                     geometry.clearGroups();
                     meshMaterial = meshMaterials[0];
                 } else if (meshMaterials.length > 1) {
                     meshMaterial = meshMaterials;
                 }
+                if (meshMaterial) {
+                    mesh = new THREE.Mesh(geometry, meshMaterial);
+                }
+            } else if (object.faceColors && brepFaces && brepFaces.length === object.faceColors.length) {
+                mesh = buildMesh(geometry, brepFaces, object.faceColors, object.GetColor());
             }
 
-            if (!meshMaterial) {
+            if (!mesh) {
                 const baseColor = object.GetColor();
                 const trans = object.transparency || 0;
-                meshMaterial = getOrCreateMaterial(baseColor.r, baseColor.g, baseColor.b, trans);
+                const meshMaterial = getOrCreateMaterial(baseColor.r, baseColor.g, baseColor.b, trans);
+                mesh = new THREE.Mesh(geometry, meshMaterial);
             }
-
-            const mesh = new THREE.Mesh(geometry, meshMaterial);
             mainObject.add(mesh);
             object3d.AddMesh(mesh);
 

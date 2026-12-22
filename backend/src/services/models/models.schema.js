@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2024 Ondsel <development@ondsel.com>
+// SPDX-FileCopyrightText: 2026 Amritpal Singh <amrit3701@gmail.com>
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
@@ -10,7 +11,7 @@ import { dataValidator, queryValidator } from '../../validators.js'
 import { userSchema } from '../users/users.schema.js'
 import { fileSchema } from '../file/file.schema.js';
 import { NotFound } from '@feathersjs/errors'
-import {removePrivateFileFields} from "../file/helpers.js";
+import {removePrivateFileFields, getKicadProjectFiles} from "../file/helpers.js";
 
 export const logErrorIdType = Type.Optional(Type.Union([ObjectIdSchema(), Type.Null()]))
 
@@ -42,7 +43,9 @@ export const modelSchema = Type.Object(
     shouldStartObjGeneration: Type.Optional(Type.Boolean()),
     attributes: Type.Optional(Type.Object({})),
     errorMsg: Type.Optional(Type.Union([errorMsgType, Type.Null()])),
+    generationWarnings: Type.Optional(Type.Union([Type.Object({}), Type.Null()])),
     objUrl: Type.String(),
+    kicadProjectFiles: Type.Optional(Type.Array(Type.Object({ name: Type.String(), url: Type.String() }))),
     isSharedModel: Type.Optional(Type.Boolean({default: false})),
     isThumbnailGenerated: Type.Optional(Type.Boolean({default: false})),
     thumbnailUrl: Type.String(),
@@ -139,6 +142,27 @@ export const modelResolver = resolve({
       }
     }
   }),
+  kicadProjectFiles: virtual(async (message, context) => {
+    const { app } = context;
+    if (!app.get('kicadEnabled') || !message.fileId) {
+      return undefined;
+    }
+    let file;
+    try {
+      file = await app.service('file').get(message.fileId);
+    } catch (error) {
+      if (error instanceof NotFound) {
+        return undefined;
+      }
+      throw error;
+    }
+    const boardName = file.currentVersion?.uniqueFileName;
+    if (!boardName || !boardName.toUpperCase().endsWith('.KICAD_PCB')) {
+      return undefined;
+    }
+    // a share link shares the board, not the rest of the project
+    return getKicadProjectFiles(app, file, !message.isSharedModel);
+  }),
   haveWriteAccess: virtual(async (_message, context) => {
     return !context.$isModelBelongsToOpenWorkspace;
   })
@@ -155,6 +179,7 @@ export const modelDataSchema = Type.Pick(modelSchema, [
   'isThumbnailGenerated',
   'attributes',
   'errorMsg',
+  'generationWarnings',
   'isSharedModel',
   'sharedModelId',
   'isSharedModelAnonymousType',
@@ -196,7 +221,7 @@ export const modelDataResolver = resolve({
   },
 })
 
-export const modelPublicFields = ['_id', 'isObjGenerated', 'objUrl'];
+export const modelPublicFields = ['_id', 'isObjGenerated', 'objUrl', 'kicadProjectFiles'];
 
 // Schema for updating existing entries
 export const modelPatchSchema = Type.Partial(modelSchema, {
