@@ -33,7 +33,7 @@ import { TransformControls } from 'three/addons/controls/TransformControls.js';
 import { fitCameraToSelection, getSelectedObject } from '@/threejs/cameraUtils'
 import { Importer } from '@/threejs/libs/import/importer';
 import { OBJ_COLOR, OBJ_HIGHLIGHTED_COLOR, EDGE_COLOR } from '@/threejs/libs/constants';
-import { getObject3dFromScene, getMeshesFromScene } from '@/threejs/libs/utils/sceneutils';
+import { getMeshesFromScene } from '@/threejs/libs/utils/sceneutils';
 import { ModelObjectType } from '@/threejs/libs/model/object';
 import { MeasurementTool, fitCircle2D, getOrthonormalBasis } from '@/threejs/measurementTool';
 
