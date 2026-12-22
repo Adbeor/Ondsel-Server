@@ -171,11 +171,24 @@ export class ImporterStep {
               cloneObj.SetRealName(meshObj.GetRealName());
               cloneObj.SetColor(meshObj.GetColor().clone());
               cloneObj.SetType(ModelObjectType.Shape);
-              const clonedThree = meshObj.GetObject3d().clone(true);
-              clonedThree.traverse(ch => {
-                if (ch.isMesh && ch.material) {
-                  ch.material = ch.material.clone();
-                  cloneObj.AddMesh(ch);
+              const clonedThree = new THREE.Object3D();
+              const origThree = meshObj.GetObject3d();
+              clonedThree.name = origThree.name;
+              clonedThree.position.copy(origThree.position);
+              clonedThree.quaternion.copy(origThree.quaternion);
+              clonedThree.scale.copy(origThree.scale);
+              origThree.traverse(ch => {
+                if (ch.isMesh) {
+                  const mat = ch.material
+                    ? (Array.isArray(ch.material) ? ch.material.map(m => m.clone()) : ch.material.clone())
+                    : undefined;
+                  const clonedMesh = new THREE.Mesh(ch.geometry, mat);
+                  clonedMesh.name = ch.name;
+                  clonedMesh.position.copy(ch.position);
+                  clonedMesh.quaternion.copy(ch.quaternion);
+                  clonedMesh.scale.copy(ch.scale);
+                  clonedThree.add(clonedMesh);
+                  cloneObj.AddMesh(clonedMesh);
                 }
               });
               cloneObj.SetObject3d(clonedThree);
