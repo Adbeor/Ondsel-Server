@@ -360,6 +360,23 @@ export class Viewer {
     this._isDestroyed = false;
     this._animFrameId = null;
     this._boundAnimate = this.animate.bind(this);
+    this.displayMode = 'flatlines';
+    try {
+      const savedDisp = localStorage.getItem('ondsel_display_mode');
+      if (savedDisp === 'flatlines' || savedDisp === 'shaded' || savedDisp === 'wireframe') {
+        this.displayMode = savedDisp;
+      }
+    } catch (_) {}
+    this._isDarkTheme = false;
+    this._edgeGeomCache = new Map();
+    this._edgeBuildGen = 0;
+    this._edgeBuildRafId = null;
+    this._edgeLineMaterial = new THREE.LineBasicMaterial({
+      color: 0x1b2230,
+      transparent: true,
+      opacity: 0.62,
+      depthWrite: false,
+    });
     this.animate();
   }
 
@@ -425,8 +442,10 @@ export class Viewer {
     }
 
     if (this.obj) {
+      this._cancelEdgeBuild();
       this.scene.remove(this.obj);
       this._disposeObject3dResources(this.obj);
+      this._clearEdgeGeomCache();
       this.obj = null;
     }
     if (this.lineSegments) {
@@ -472,6 +491,8 @@ export class Viewer {
       this.clearSectionCapsAndStencils();
       this.setSectionAnalysis({});
     }
+
+    this.applyDisplayMode();
 
     this.onLoadCallback();
   }
@@ -2121,6 +2142,7 @@ export class Viewer {
 
   destroy() {
     this._isDestroyed = true;
+    this._cancelEdgeBuild();
     if (this._animFrameId !== null) {
       cancelAnimationFrame(this._animFrameId);
       this._animFrameId = null;
@@ -2213,14 +2235,20 @@ export class Viewer {
       this.controls = null;
     }
     if (this.obj) {
+      this._cancelEdgeBuild();
       this.scene.remove(this.obj);
       this._disposeObject3dResources(this.obj);
+      this._clearEdgeGeomCache();
       this.obj = null;
     }
     if (this.lineSegments) {
       this.scene.remove(this.lineSegments);
       this._disposeObject3dResources(this.lineSegments);
       this.lineSegments = null;
+    }
+    if (this._edgeLineMaterial) {
+      try { this._edgeLineMaterial.dispose(); } catch (_) {}
+      this._edgeLineMaterial = null;
     }
     if (this.renderer) {
       try {
@@ -2281,12 +2309,186 @@ export class Viewer {
 
   setDarkTheme(isDark) {
     this.isDarkTheme = !!isDark;
+    this._isDarkTheme = this.isDarkTheme;
+    this._updateEdgeMaterialStyle();
     if (this.measurementTool && typeof this.measurementTool.setDarkTheme === 'function') {
       this.measurementTool.setDarkTheme(isDark);
     }
     if (this.sectionActive && this.sectionPaletteMode === 'unified') {
       this.rebuildSectionCaps();
     }
+  }
+
+  _cancelEdgeBuild() {
+    this._edgeBuildGen++;
+    if (this._edgeBuildRafId !== null) {
+      cancelAnimationFrame(this._edgeBuildRafId);
+      this._edgeBuildRafId = null;
+    }
+  }
+
+  _clearEdgeGeomCache() {
+    if (!this._edgeGeomCache) return;
+    for (const edgeGeom of this._edgeGeomCache.values()) {
+      if (edgeGeom) {
+        try { edgeGeom.dispose(); } catch (_) {}
+      }
+    }
+    this._edgeGeomCache.clear();
+  }
+
+  _updateEdgeMaterialStyle() {
+    if (!this._edgeLineMaterial) return;
+    const isDark = Boolean(this.isDarkTheme || this._isDarkTheme);
+    if (this.displayMode === 'wireframe') {
+      this._edgeLineMaterial.color.setHex(isDark ? 0xcbd5e1 : 0x1e293b);
+      this._edgeLineMaterial.opacity = 0.88;
+    } else {
+      // Crisp subtle CAD charcoal edges that read clearly on both dark and light backgrounds
+      this._edgeLineMaterial.color.setHex(isDark ? 0x11161f : 0x1b2230);
+      this._edgeLineMaterial.opacity = isDark ? 0.68 : 0.58;
+    }
+    this._edgeLineMaterial.needsUpdate = true;
+  }
+
+  _getMeshTriangleCount(geom) {
+    if (!geom || !geom.attributes || !geom.attributes.position) return 0;
+    if (geom.index) return Math.floor(geom.index.count / 3);
+    return Math.floor(geom.attributes.position.count / 3);
+  }
+
+  _attachEdgeOverlayToMesh(mesh, thresholdAngle = 28) {
+    if (!mesh || !mesh.isMesh || !mesh.geometry) return null;
+    // Skip ultra-dense raw STL-in-BRep meshes (>45k tris) to avoid spiderweb lines & slowdowns
+    const triCount = this._getMeshTriangleCount(mesh.geometry);
+    if (triCount === 0 || triCount > 45000) return null;
+
+    const existing = mesh.children.find(c => c.userData && c.userData.isCadEdgeOverlay);
+    if (existing) {
+      existing.visible = (this.displayMode === 'flatlines' || this.displayMode === 'wireframe');
+      return existing;
+    }
+
+    const key = mesh.geometry.uuid;
+    let edgeGeom = this._edgeGeomCache.get(key);
+    if (edgeGeom === undefined) {
+      try {
+        edgeGeom = new THREE.EdgesGeometry(mesh.geometry, thresholdAngle);
+        if (!edgeGeom.attributes.position || edgeGeom.attributes.position.count === 0) {
+          edgeGeom.dispose();
+          edgeGeom = null;
+        }
+      } catch (_) {
+        edgeGeom = null;
+      }
+      this._edgeGeomCache.set(key, edgeGeom);
+    }
+    if (!edgeGeom) return null;
+
+    const lineSeg = new THREE.LineSegments(edgeGeom, this._edgeLineMaterial);
+    lineSeg.userData.isCadEdgeOverlay = true;
+    lineSeg.userData.isHelperMesh = true;
+    // Never intercept mouse picking or measurement raycasts
+    lineSeg.raycast = () => {};
+    lineSeg.renderOrder = this.sectionActive ? 4 : 1;
+    lineSeg.visible = (this.displayMode === 'flatlines' || this.displayMode === 'wireframe');
+    mesh.add(lineSeg);
+    return lineSeg;
+  }
+
+  setDisplayMode(mode) {
+    if (mode !== 'flatlines' && mode !== 'shaded' && mode !== 'wireframe') return;
+    this.displayMode = mode;
+    try {
+      localStorage.setItem('ondsel_display_mode', mode);
+    } catch (_) {}
+    this.applyDisplayMode();
+  }
+
+  applyDisplayMode() {
+    this._cancelEdgeBuild();
+    this._updateEdgeMaterialStyle();
+    if (!this.obj) return;
+
+    const wantEdges = (this.displayMode === 'flatlines' || this.displayMode === 'wireframe');
+    const isWireframe = (this.displayMode === 'wireframe');
+    const isFlatLines = (this.displayMode === 'flatlines');
+
+    if (this._edgeLineMaterial) {
+      this._edgeLineMaterial.clippingPlanes = this.sectionActive ? [this.sectionPlane] : [];
+      this._edgeLineMaterial.needsUpdate = true;
+    }
+
+    const meshesNeedingEdges = [];
+
+    this.obj.traverse((child) => {
+      if (child.userData && child.userData.isCadEdgeOverlay) {
+        child.visible = wantEdges;
+        child.renderOrder = this.sectionActive ? 4 : 1;
+        return;
+      }
+      if (
+        child.isMesh &&
+        !child.userData.isStencilMesh &&
+        !child.userData.isHelperMesh &&
+        !child.userData.isCapMesh
+      ) {
+        const updateMat = (mat) => {
+          if (!mat) return;
+          if (isWireframe) {
+            mat.colorWrite = false;
+            mat.depthWrite = false;
+            mat.polygonOffset = false;
+          } else {
+            mat.colorWrite = true;
+            mat.depthWrite = !mat.transparent;
+            mat.polygonOffset = isFlatLines;
+            if (isFlatLines) {
+              mat.polygonOffsetFactor = 1;
+              mat.polygonOffsetUnits = 1;
+            }
+          }
+          mat.needsUpdate = true;
+        };
+        if (Array.isArray(child.material)) {
+          child.material.forEach(updateMat);
+        } else if (child.material) {
+          updateMat(child.material);
+        }
+
+        if (wantEdges) {
+          const hasOverlay = child.children.some(c => c.userData && c.userData.isCadEdgeOverlay);
+          if (!hasOverlay) {
+            meshesNeedingEdges.push(child);
+          }
+        }
+      }
+    });
+
+    if (!wantEdges || meshesNeedingEdges.length === 0) return;
+
+    // Progressive non-blocking chunked build (~10ms/frame budget so UI stays 60fps even on 600-part assemblies)
+    const gen = this._edgeBuildGen;
+    let cursor = 0;
+    const step = () => {
+      if (this._isDestroyed || gen !== this._edgeBuildGen) {
+        this._edgeBuildRafId = null;
+        return;
+      }
+      const start = performance.now();
+      while (cursor < meshesNeedingEdges.length) {
+        this._attachEdgeOverlayToMesh(meshesNeedingEdges[cursor++], 28);
+        if (performance.now() - start >= 10) {
+          break;
+        }
+      }
+      if (cursor < meshesNeedingEdges.length) {
+        this._edgeBuildRafId = requestAnimationFrame(step);
+      } else {
+        this._edgeBuildRafId = null;
+      }
+    };
+    this._edgeBuildRafId = requestAnimationFrame(step);
   }
 
   initSectionAnalysis() {
@@ -3176,6 +3378,17 @@ export class Viewer {
             }
           });
         }
+        if (this._edgeLineMaterial) {
+          this._edgeLineMaterial.clippingPlanes = [ this.sectionPlane ];
+          this._edgeLineMaterial.needsUpdate = true;
+        }
+        if (this.obj) {
+          this.obj.traverse((child) => {
+            if (child.userData && child.userData.isCadEdgeOverlay) {
+              child.renderOrder = 4;
+            }
+          });
+        }
         this._isSectionClippingApplied = true;
       }
 
@@ -3258,6 +3471,17 @@ export class Viewer {
               child.material.clippingPlanes = [];
               child.renderOrder = 0;
               child.material.needsUpdate = true;
+            }
+          });
+        }
+        if (this._edgeLineMaterial) {
+          this._edgeLineMaterial.clippingPlanes = [];
+          this._edgeLineMaterial.needsUpdate = true;
+        }
+        if (this.obj) {
+          this.obj.traverse((child) => {
+            if (child.userData && child.userData.isCadEdgeOverlay) {
+              child.renderOrder = 1;
             }
           });
         }
@@ -3721,7 +3945,17 @@ export class Viewer {
       if (!wrapper || existingMeshes.length === 0) continue;
 
       if (hdPrimitives.length === 1 && existingMeshes.length === 1) {
-        existingMeshes[0].geometry = hdPrimitives[0].geometry;
+        const m = existingMeshes[0];
+        // Remove stale edge overlay so it rebuilds cleanly on the new HD geometry
+        for (const ch of [...m.children]) {
+          if (ch.userData && ch.userData.isCadEdgeOverlay) {
+            m.remove(ch);
+          }
+        }
+        m.geometry = hdPrimitives[0].geometry;
+        if (this.displayMode === 'flatlines' || this.displayMode === 'wireframe') {
+          this._attachEdgeOverlayToMesh(m, 28);
+        }
       } else {
         // Multi-primitive (e.g. per-face colored part): preserve clipping planes, opacity, and selection state
         const templateMat = Array.isArray(existingMeshes[0].material)
@@ -3760,6 +3994,9 @@ export class Viewer {
           newMesh.name = obj.name || 'HD_Part';
           wrapper.add(newMesh);
           obj.AddMesh(newMesh);
+          if (this.displayMode === 'flatlines' || this.displayMode === 'wireframe') {
+            this._attachEdgeOverlayToMesh(newMesh, 28);
+          }
         }
       }
 

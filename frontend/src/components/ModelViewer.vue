@@ -217,6 +217,88 @@ SPDX-License-Identifier: AGPL-3.0-or-later
         </v-card>
       </v-menu>
 
+      <!-- Display Mode Menu Button (Flat Lines / Shaded / Wireframe) -->
+      <v-menu
+        v-model="displayMenuOpen"
+        location="top start"
+        transition="slide-y-reverse-transition"
+      >
+        <template v-slot:activator="{ props }">
+          <v-btn
+            v-bind="props"
+            variant="elevated"
+            icon
+            size="large"
+            elevation="4"
+            class="mr-2"
+            :style="'background-color: rgba(var(--v-theme-surface), 0.95); color: rgb(var(--v-theme-on-surface)); border: 1px solid rgba(var(--v-theme-on-surface), 0.15);'"
+          >
+            <v-icon :color="'on-surface'">
+              {{ displayMode === 'flatlines' ? 'mdi-cube-outline' : (displayMode === 'shaded' ? 'mdi-cube' : 'mdi-vector-polygon') }}
+            </v-icon>
+            <v-tooltip activator="parent" location="top">
+              Visualización: {{ displayModeTitle }} (clic para cambiar)
+            </v-tooltip>
+          </v-btn>
+        </template>
+
+        <v-card width="270" class="pa-2" elevation="8" rounded="lg" style="backdrop-filter: blur(12px); background-color: rgba(var(--v-theme-surface), 0.98);">
+          <div class="px-3 pt-2 pb-1 d-flex align-center justify-space-between">
+            <div class="d-flex align-center">
+              <v-icon size="small" class="mr-2" color="primary">mdi-cube-scan</v-icon>
+              <span class="text-subtitle-2 font-weight-bold">Modo de Visualización</span>
+            </div>
+            <v-btn icon="mdi-close" variant="text" size="x-small" @click="displayMenuOpen = false" />
+          </div>
+          <v-divider class="my-1" />
+          <v-list density="compact" nav class="pa-1">
+            <v-list-item
+              :active="displayMode === 'flatlines'"
+              color="primary"
+              rounded="md"
+              class="mb-1"
+              @click="setDisplayMode('flatlines')"
+            >
+              <template v-slot:prepend>
+                <v-icon :color="displayMode === 'flatlines' ? 'primary' : undefined">mdi-cube-outline</v-icon>
+              </template>
+              <v-list-item-title class="font-weight-bold text-body-2 d-flex align-center justify-space-between">
+                <span>Flat Lines (CAD)</span>
+                <v-chip size="x-small" color="primary" variant="tonal" class="ml-2 font-weight-bold">Defecto</v-chip>
+              </v-list-item-title>
+              <v-list-item-subtitle class="text-caption">Sombreado + aristas vivas nítidas</v-list-item-subtitle>
+            </v-list-item>
+
+            <v-list-item
+              :active="displayMode === 'shaded'"
+              color="primary"
+              rounded="md"
+              class="mb-1"
+              @click="setDisplayMode('shaded')"
+            >
+              <template v-slot:prepend>
+                <v-icon :color="displayMode === 'shaded' ? 'primary' : undefined">mdi-cube</v-icon>
+              </template>
+              <v-list-item-title class="font-weight-medium text-body-2">Shaded</v-list-item-title>
+              <v-list-item-subtitle class="text-caption">Superficies limpias sin líneas</v-list-item-subtitle>
+            </v-list-item>
+
+            <v-list-item
+              :active="displayMode === 'wireframe'"
+              color="primary"
+              rounded="md"
+              @click="setDisplayMode('wireframe')"
+            >
+              <template v-slot:prepend>
+                <v-icon :color="displayMode === 'wireframe' ? 'primary' : undefined">mdi-vector-polygon</v-icon>
+              </template>
+              <v-list-item-title class="font-weight-medium text-body-2">Wireframe (Aristas)</v-list-item-title>
+              <v-list-item-subtitle class="text-caption">Solo contornos y bordes CAD</v-list-item-subtitle>
+            </v-list-item>
+          </v-list>
+        </v-card>
+      </v-menu>
+
       <!-- Measurement Tool Button -->
       <v-btn
         :color="measureActive ? 'primary' : undefined"
@@ -1408,6 +1490,12 @@ export default {
     invertY: (typeof localStorage !== 'undefined' && localStorage.getItem('ondsel_invert_y_v2') !== null) ? localStorage.getItem('ondsel_invert_y_v2') === 'true' : false,
     showPivotAlways: (typeof localStorage !== 'undefined' && localStorage.getItem('ondsel_show_pivot_always') === 'true') || false,
     navMenuOpen: false,
+    displayMode: (() => {
+      if (typeof localStorage === 'undefined') return 'flatlines';
+      const stored = localStorage.getItem('ondsel_display_mode');
+      return (stored === 'flatlines' || stored === 'shaded' || stored === 'wireframe') ? stored : 'flatlines';
+    })(),
+    displayMenuOpen: false,
     measurePanelPos: { x: null, y: null },
     sectionPanelPos: { x: null, y: null },
     measurePanelCollapsed: false,
@@ -1437,6 +1525,14 @@ export default {
         case 'blender': return 'Blender';
         case 'trackball': return 'Trackball (Giro Libre 360°)';
         default: return 'CAD Turntable (FreeCAD)';
+      }
+    },
+    displayModeTitle() {
+      switch (this.displayMode) {
+        case 'flatlines': return 'Flat Lines (CAD)';
+        case 'shaded': return 'Shaded';
+        case 'wireframe': return 'Wireframe';
+        default: return 'Flat Lines (CAD)';
       }
     },
     visibleMeasurementBadges() {
@@ -1658,6 +1754,9 @@ export default {
       if (typeof this.viewer.setShowPivotAlways === 'function') {
         this.viewer.setShowPivotAlways(this.showPivotAlways);
       }
+      if (typeof this.viewer.setDisplayMode === 'function') {
+        this.viewer.setDisplayMode(this.displayMode);
+      }
       this.viewport3d.appendChild(this.viewer.renderer.domElement);
     },
 
@@ -1806,6 +1905,18 @@ export default {
         this.viewer.setShowPivotAlways(this.showPivotAlways);
       }
       this.showSnackbar(this.showPivotAlways ? 'Punto de pivote: Siempre visible' : 'Punto de pivote: Visible al activar modo movimiento o giro');
+    },
+
+    setDisplayMode(mode) {
+      this.displayMode = mode;
+      this.displayMenuOpen = false;
+      try {
+        localStorage.setItem('ondsel_display_mode', mode);
+      } catch (_) {}
+      if (this.viewer && typeof this.viewer.setDisplayMode === 'function') {
+        this.viewer.setDisplayMode(mode);
+      }
+      this.showSnackbar(`Visualización: ${this.displayModeTitle}`);
     },
 
     toggleMeasurement() {
