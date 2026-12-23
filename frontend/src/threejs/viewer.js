@@ -2423,6 +2423,10 @@ export class Viewer {
 
     this.obj.traverse((child) => {
       if (child.userData && child.userData.isCadEdgeOverlay) {
+        if (this._edgeLineMaterial && child.material !== this._edgeLineMaterial) {
+          try { child.material?.dispose?.(); } catch (_) {}
+          child.material = this._edgeLineMaterial;
+        }
         child.visible = wantEdges;
         child.renderOrder = this.sectionActive ? 4 : 1;
         return;
@@ -2457,8 +2461,12 @@ export class Viewer {
         }
 
         if (wantEdges) {
-          const hasOverlay = child.children.some(c => c.userData && c.userData.isCadEdgeOverlay);
-          if (!hasOverlay) {
+          const hasMeshOverlay = child.children.some(c => c.userData && c.userData.isCadEdgeOverlay);
+          const hasParentNativeEdges = Boolean(
+            child.parent && child.parent.children &&
+            child.parent.children.some(c => c.userData && c.userData.isNativeBrepEdges)
+          );
+          if (!hasMeshOverlay && !hasParentNativeEdges) {
             meshesNeedingEdges.push(child);
           }
         }
@@ -2467,7 +2475,7 @@ export class Viewer {
 
     if (!wantEdges || meshesNeedingEdges.length === 0) return;
 
-    // Progressive non-blocking chunked build (~10ms/frame budget so UI stays 60fps even on 600-part assemblies)
+    // Progressive non-blocking chunked fallback for legacy/non-native meshes (~10ms/frame budget)
     const gen = this._edgeBuildGen;
     let cursor = 0;
     const step = () => {
@@ -2477,7 +2485,7 @@ export class Viewer {
       }
       const start = performance.now();
       while (cursor < meshesNeedingEdges.length) {
-        this._attachEdgeOverlayToMesh(meshesNeedingEdges[cursor++], 28);
+        this._attachEdgeOverlayToMesh(meshesNeedingEdges[cursor++], 22);
         if (performance.now() - start >= 10) {
           break;
         }
@@ -3906,7 +3914,7 @@ export class Viewer {
    * Hot-swap geometry on a ModelObject3D (and any instanced App::Link sharing its original BufferGeometry)
    * with a higher-precision HD mesh without reloading the scene or losing camera/selection/clipping state.
    */
-  _hotSwapModelObjectGeometries(matchNames, hdPrimitives, hdSource = 'server') {
+  _hotSwapModelObjectGeometries(matchNames, hdPrimitives, hdSource = 'server', hdLineGeoms = []) {
     if (!this.model || !hdPrimitives || hdPrimitives.length === 0) return 0;
     const nameSet = new Set(matchNames.filter(Boolean));
     const allObjs = this.model.GetObjects ? this.model.GetObjects() : [];
@@ -3946,15 +3954,14 @@ export class Viewer {
 
       if (hdPrimitives.length === 1 && existingMeshes.length === 1) {
         const m = existingMeshes[0];
-        // Remove stale edge overlay so it rebuilds cleanly on the new HD geometry
         for (const ch of [...m.children]) {
           if (ch.userData && ch.userData.isCadEdgeOverlay) {
             m.remove(ch);
           }
         }
         m.geometry = hdPrimitives[0].geometry;
-        if (this.displayMode === 'flatlines' || this.displayMode === 'wireframe') {
-          this._attachEdgeOverlayToMesh(m, 28);
+        if (!hdLineGeoms.length && (this.displayMode === 'flatlines' || this.displayMode === 'wireframe')) {
+          this._attachEdgeOverlayToMesh(m, 22);
         }
       } else {
         // Multi-primitive (e.g. per-face colored part): preserve clipping planes, opacity, and selection state
@@ -3994,9 +4001,29 @@ export class Viewer {
           newMesh.name = obj.name || 'HD_Part';
           wrapper.add(newMesh);
           obj.AddMesh(newMesh);
-          if (this.displayMode === 'flatlines' || this.displayMode === 'wireframe') {
-            this._attachEdgeOverlayToMesh(newMesh, 28);
+          if (!hdLineGeoms.length && (this.displayMode === 'flatlines' || this.displayMode === 'wireframe')) {
+            this._attachEdgeOverlayToMesh(newMesh, 22);
           }
+        }
+      }
+
+      // Replace any native B-Rep edge overlay on wrapper with the HD B-Rep edges
+      if (hdLineGeoms && hdLineGeoms.length > 0) {
+        for (const ch of [...wrapper.children]) {
+          if (ch.userData && ch.userData.isCadEdgeOverlay) {
+            wrapper.remove(ch);
+          }
+        }
+        const showEdges = (this.displayMode === 'flatlines' || this.displayMode === 'wireframe');
+        for (const lg of hdLineGeoms) {
+          const lineObj = new THREE.LineSegments(lg, this._edgeLineMaterial);
+          lineObj.userData.isCadEdgeOverlay = true;
+          lineObj.userData.isNativeBrepEdges = true;
+          lineObj.userData.isHelperMesh = true;
+          lineObj.raycast = () => {};
+          lineObj.renderOrder = this.sectionActive ? 4 : 1;
+          lineObj.visible = showEdges;
+          wrapper.add(lineObj);
         }
       }
 
@@ -4044,6 +4071,7 @@ export class Viewer {
       }
 
       const hdPrimitives = [];
+      const hdLineGeoms = [];
       const collect = (node) => {
         if (node.isMesh && node.geometry) {
           const creasedGeom = computeCreasedNormals(node.geometry, 35);
@@ -4053,6 +4081,8 @@ export class Viewer {
             color: srcMat && srcMat.color ? srcMat.color.clone() : null,
             transparency: srcMat && typeof srcMat.opacity === 'number' && srcMat.opacity < 0.995 ? (1.0 - srcMat.opacity) : 0,
           });
+        } else if (node.isLineSegments && node.geometry) {
+          hdLineGeoms.push(node.geometry);
         }
         for (const ch of (node.children || [])) {
           collect(ch);
@@ -4061,7 +4091,7 @@ export class Viewer {
       collect(rootNode);
 
       if (hdPrimitives.length > 0) {
-        totalUpgraded += this._hotSwapModelObjectGeometries(matchNames, hdPrimitives, hdSource);
+        totalUpgraded += this._hotSwapModelObjectGeometries(matchNames, hdPrimitives, hdSource, hdLineGeoms);
       }
     }
     return totalUpgraded;

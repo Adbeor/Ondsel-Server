@@ -305,18 +305,23 @@ export class ImporterGlb {
       const extras = threeNode.userData || {};
       const hasCadMeta = Boolean(extras.realName || extras.nodeKind || extras.fcType);
 
-      // Direct primitive meshes created by GLTFLoader for a multi-primitive mesh have no CAD extras
+      // Direct primitive meshes & native B-Rep edge LineSegments created by GLTFLoader have no CAD extras
       const directPrimitiveMeshes = [];
+      const directPrimitiveLines = [];
       const childCadNodes = [];
 
       if (threeNode.isMesh) {
         directPrimitiveMeshes.push(threeNode);
+      } else if (threeNode.isLineSegments) {
+        directPrimitiveLines.push(threeNode);
       }
       for (const ch of (threeNode.children || [])) {
         const chExtras = ch.userData || {};
         const chHasMeta = Boolean(chExtras.realName || chExtras.nodeKind || chExtras.fcType);
         if (ch.isMesh && !chHasMeta && (!ch.children || ch.children.length === 0)) {
           directPrimitiveMeshes.push(ch);
+        } else if (ch.isLineSegments && !chHasMeta && (!ch.children || ch.children.length === 0)) {
+          directPrimitiveLines.push(ch);
         } else {
           childCadNodes.push(ch);
         }
@@ -399,6 +404,29 @@ export class ImporterGlb {
         wrapper.add(mesh);
         modelObj.AddMesh(mesh);
         totalMeshes++;
+      }
+
+      // Attach exact native B-Rep topological edges (mode=1 LINES primitives from FreeCAD C++)
+      for (const srcLine of directPrimitiveLines) {
+        if (!srcLine.geometry) continue;
+        const lineMat = new THREE.LineBasicMaterial({
+          color: 0x1b2230,
+          transparent: true,
+          opacity: 0.62,
+          depthWrite: false,
+        });
+        const lineObj = new THREE.LineSegments(srcLine.geometry, lineMat);
+        lineObj.name = `${label}_edges`;
+        lineObj.userData.isCadEdgeOverlay = true;
+        lineObj.userData.isNativeBrepEdges = true;
+        lineObj.userData.isHelperMesh = true;
+        lineObj.raycast = () => {};
+        if (srcLine !== threeNode) {
+          lineObj.position.copy(srcLine.position);
+          lineObj.quaternion.copy(srcLine.quaternion);
+          lineObj.scale.copy(srcLine.scale);
+        }
+        wrapper.add(lineObj);
       }
 
       if (modelObj.IsShapeType()) {
