@@ -1,16 +1,42 @@
 // SPDX-FileCopyrightText: 2024 Ondsel <development@ondsel.com>
+// SPDX-FileCopyrightText: 2026 Amritpal Singh <amrit3701@gmail.com>
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import * as THREE from 'three';
+
+if (typeof window !== 'undefined') {
+  window.__THREE__ = THREE;
+}
+
+// Eliminate coplanar Z-fighting / stippling noise in section cuts.
+// When a section clipping plane cuts coplanar with geometry faces (e.g. pocket floors, step faces),
+// perspective interpolation jitter in IEEE 754 float32 causes fragments to oscillate around 0,
+// creating static salt-and-pepper noise and breaking manifold parity in stencil capping.
+// Introducing an epsilon tolerance (clipBias) ensures all coplanar fragments evaluate cleanly.
+if (THREE.ShaderChunk && THREE.ShaderChunk.clipping_planes_fragment) {
+  THREE.ShaderChunk.clipping_planes_fragment = THREE.ShaderChunk.clipping_planes_fragment
+    .replaceAll(
+      'dot( vClipPosition, plane.xyz ) > plane.w',
+      'dot( vClipPosition, plane.xyz ) > ( plane.w + max( 0.001, abs( plane.w ) * 0.0001 ) )'
+    )
+    .replaceAll(
+      'dot( - vViewPosition, plane.xyz ) > plane.w',
+      'dot( - vViewPosition, plane.xyz ) > ( plane.w + max( 0.001, abs( plane.w ) * 0.0001 ) )'
+    );
+}
 import { OBJLoader } from 'three/addons/loaders/OBJLoader.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { TrackballControls } from 'three/addons/controls/TrackballControls.js';
 import { TransformControls } from 'three/addons/controls/TransformControls.js';
 
 import { fitCameraToSelection, getSelectedObject } from '@/threejs/cameraUtils'
 import { Importer } from '@/threejs/libs/import/importer';
+import { computeCreasedNormals } from '@/threejs/libs/import/importerglb';
 import { OBJ_COLOR, OBJ_HIGHLIGHTED_COLOR, EDGE_COLOR } from '@/threejs/libs/constants';
-import { getObject3dFromScene } from '@/threejs/libs/utils/sceneutils';
+import { getMeshesFromScene } from '@/threejs/libs/utils/sceneutils';
+import { ModelObjectType } from '@/threejs/libs/model/object';
 import { MeasurementTool, fitCircle2D, getOrthonormalBasis } from '@/threejs/measurementTool';
 
 
@@ -135,17 +161,21 @@ void main() {
 
   vec3 col = mix(uBgColor, uLineColor, clamp(finalLine, 0.0, 1.0));
   gl_FragColor = vec4(col, 1.0);
+  #include <colorspace_fragment>
 }
 `;
 
 export class Viewer {
 
-  constructor(url, width, height, viewport, window, onLoadCallback, onModelClickCallback=null) {
+  constructor(url, width, height, viewport, window, onLoadCallback, onModelClickCallback=null, onLoadProgressCallback=null) {
     this.url = url;
     this.width = width;
     this.height = height;
     this.viewport = viewport;
     this.window = window;
+    if (typeof window !== 'undefined') {
+      window.__ondsel_viewer = this;
+    }
     this.obj = null;
     this.lineSegments = null;
     this.axisHelper = null
@@ -158,6 +188,7 @@ export class Viewer {
     this.raycaster = new THREE.Raycaster();
     this.selectedObjs = [];
     this.isolatedObject = null;
+    this.isolatedObjects = null;
     this.onContextMenuCallback = null;
     this.pointerDownPos = { x: 0, y: 0 };
     this.pointerDownTime = 0;
@@ -165,8 +196,48 @@ export class Viewer {
     this.rightPointerDownTime = 0;
     this.onLoadCallback = onLoadCallback;
     this.onModelClickCallback = onModelClickCallback;
+    this.onLoadProgressCallback = onLoadProgressCallback;
     this.importer = new Importer();
     this.model = null;
+
+    let savedNavStyle = 'orbit';
+    try {
+      const stored = localStorage.getItem('ondsel_nav_style');
+      if (stored) {
+        if (stored === 'trackball' && !localStorage.getItem('ondsel_nav_style_explicit_trackball')) {
+          savedNavStyle = 'orbit';
+          localStorage.setItem('ondsel_nav_style', 'orbit');
+        } else if (['orbit', 'touchpad', 'cad', 'blender', 'trackball'].includes(stored)) {
+          savedNavStyle = stored;
+        }
+      }
+    } catch (_) {}
+    this.navigationStyle = savedNavStyle;
+
+    let savedInvertY = false;
+    try {
+      const stored = localStorage.getItem('ondsel_invert_y_v2');
+      if (stored !== null) {
+        savedInvertY = (stored === 'true');
+      }
+    } catch (_) {}
+    this.invertY = savedInvertY;
+
+    this.isShiftDown = false;
+    this.isAltDown = false;
+    this.isPointerDown = false;
+    let savedShowPivotAlways = false;
+    try {
+      savedShowPivotAlways = (localStorage.getItem('ondsel_show_pivot_always') === 'true');
+    } catch (_) {}
+    this.showPivotAlways = savedShowPivotAlways;
+    this.pivotIndicator = null;
+    this._pivotFlashActive = false;
+    this._pivotFlashTimer = null;
+    this._lastCameraMoveTime = 0;
+    this.onNavigationStyleChangedCallback = null;
+    this.onNavigationChange = null;
+    this.onModifierChange = null;
 
     this.initViewer();
   }
@@ -209,6 +280,7 @@ export class Viewer {
     this.createLights();
 
     this.initControls();
+    this.initPivotIndicator();
     this.measurementTool = new MeasurementTool(this);
 
     this.loadOBJ();
@@ -217,49 +289,157 @@ export class Viewer {
     this.onPointerMoveHandler = this.onPointerMove.bind(this);
     this.onPointerUpHandler = this.onPointerUp.bind(this);
     this.onContextMenuHandler = this.onContextMenu.bind(this);
+    this.onDblClickHandler = this.onDblClick.bind(this);
 
     this.viewport.addEventListener('pointerdown', this.onPointerDownHandler);
     this.viewport.addEventListener('pointermove', this.onPointerMoveHandler);
     this.viewport.addEventListener('pointerup', this.onPointerUpHandler);
     this.viewport.addEventListener('contextmenu', this.onContextMenuHandler);
+    this.viewport.addEventListener('dblclick', this.onDblClickHandler);
 
-    this.animate()
+    this.isPointerOver = false;
+    this.onPointerEnterHandler = (e) => {
+      this.isPointerOver = true;
+      if (e) {
+        this.isShiftDown = !!e.shiftKey;
+        this.isAltDown = !!e.altKey;
+        if (typeof this.onModifierChange === 'function') {
+          this.onModifierChange(this.isShiftDown || this.isAltDown);
+        }
+        this.updateCursor();
+      }
+    };
+    this.onPointerLeaveHandler = () => {
+      this.isPointerOver = false;
+      this.isPointerDown = false;
+      this.lastPointerPos = null;
+      this.isShiftDown = false;
+      this.isAltDown = false;
+      if (typeof this.onModifierChange === 'function') {
+        this.onModifierChange(false);
+      }
+      this.updateCursor();
+    };
+    this.viewport.addEventListener('pointerenter', this.onPointerEnterHandler);
+    this.viewport.addEventListener('pointerleave', this.onPointerLeaveHandler);
+    if (this.renderer && this.renderer.domElement) {
+      this.renderer.domElement.addEventListener('pointerenter', this.onPointerEnterHandler);
+      this.renderer.domElement.addEventListener('pointerleave', this.onPointerLeaveHandler);
+    }
+    this.onWindowPointerUpHandler = () => {
+      this.isPointerDown = false;
+      if (this.sectionTransformControl && this.sectionActive && this.sectionShowGizmo) {
+        this.sectionTransformControl.enabled = true;
+      }
+      if (this._isDraggingSectionPlane) {
+        this._isDraggingSectionPlane = false;
+        if (this.controls) {
+          this.controls.enabled = true;
+          if (this.controls.state !== undefined) this.controls.state = -1;
+          if (this.controls._state !== undefined) this.controls._state = 0;
+        }
+      }
+    };
+    window.addEventListener('pointerup', this.onWindowPointerUpHandler);
+
+    this.onWindowResizeHandler = () => {
+      if (!this.viewport || !this.renderer || !this.camera) return;
+      const w = this.viewport.clientWidth || this.width || window.innerWidth;
+      const h = this.viewport.clientHeight || this.height || window.innerHeight;
+      this.width = w;
+      this.height = h;
+      this.camera.aspect = w / h;
+      this.camera.updateProjectionMatrix();
+      this.renderer.setSize(w, h);
+      if (this.controls && typeof this.controls.handleResize === 'function') {
+        this.controls.handleResize();
+      }
+    };
+    window.addEventListener('resize', this.onWindowResizeHandler);
+
+    this._isDestroyed = false;
+    this._animFrameId = null;
+    this._boundAnimate = this.animate.bind(this);
+    this.animate();
   }
 
   animate() {
-    requestAnimationFrame( this.animate.bind(this));
+    if (this._isDestroyed) return;
+    this._animFrameId = requestAnimationFrame(this._boundAnimate);
 
-    this.controls.update();
+    if (this.controls) {
+      this.controls.update();
+    }
 
     if (this.measurementTool && (this.measurementTool.isActive || (this.measurementTool.hasVisibleBadges && this.measurementTool.hasVisibleBadges()))) {
       this.measurementTool.update();
     }
 
-    this.renderer.render(this.scene, this.camera);
+    this.updatePivotIndicator();
+
+    if (this.renderer && this.scene && this.camera) {
+      this.renderer.render(this.scene, this.camera);
+    }
+  }
+
+  _disposeObject3dResources(root) {
+    if (!root) return;
+    const disposedGeoms = new Set();
+    const disposedMats = new Set();
+    root.traverse((node) => {
+      if (node.geometry && !disposedGeoms.has(node.geometry)) {
+        disposedGeoms.add(node.geometry);
+        try { node.geometry.dispose(); } catch (_) {}
+      }
+      if (node.material) {
+        const mats = Array.isArray(node.material) ? node.material : [node.material];
+        for (const m of mats) {
+          if (m && !disposedMats.has(m)) {
+            disposedMats.add(m);
+            try { m.dispose(); } catch (_) {}
+          }
+        }
+      }
+    });
   }
 
   createLights() {
-    const ambientLight = new THREE.AmbientLight(0xcccccc, 0.2);
+    const ambientLight = new THREE.AmbientLight(0xcccccc, 0.2 * Math.PI);
     this.scene.add(ambientLight);
-    const pointLight = new THREE.PointLight(0xffffff, 0.8);
+    const pointLight = new THREE.PointLight(0xffffff, 0.8 * Math.PI, 0, 0);
     this.camera.add(pointLight);
   }
 
   loadOBJ() {
     this.objLoader = new OBJLoader();
 
+    // Cancel any in-flight workers from a previous load before starting a new one
+    if (this.importer && this.importer.activeImporter) {
+      try {
+        if (typeof this.importer.activeImporter.ClearContent === 'function') {
+          this.importer.activeImporter.ClearContent();
+        } else if (typeof this.importer.activeImporter.Reset === 'function') {
+          this.importer.activeImporter.Reset();
+        }
+      } catch (_) {}
+    }
+
     if (this.obj) {
       this.scene.remove(this.obj);
+      this._disposeObject3dResources(this.obj);
+      this.obj = null;
     }
     if (this.lineSegments) {
       this.scene.remove(this.lineSegments);
+      this._disposeObject3dResources(this.lineSegments);
+      this.lineSegments = null;
     }
     if (this.customPlaneHelper) {
       this.scene.remove(this.customPlaneHelper);
       this.customPlaneHelper = null;
     }
     this.clearSectionCapsAndStencils();
-    this.importer.LoadFile(this.url, this.onFileConverted.bind(this));
+    this.importer.LoadFile(this.url, this.onFileConverted.bind(this), this.onLoadProgressCallback);
   }
 
   onFileConverted(model) {
@@ -267,11 +447,11 @@ export class Viewer {
     this.obj = model.GetCompoundObject();
     this.initPartIndexMap();
     this.scene.add(this.obj)
-    this.lineSegments = new THREE.Group()
-    for (let obj of this.obj.children) {
-      for (let child of obj.children) {
-        if (child instanceof THREE.Mesh) {
-          if (child.geometry !== undefined) {
+    this.lineSegments = new THREE.Group();
+    if (ViewerConfig.showEdges) {
+      for (let obj of this.obj.children) {
+        for (let child of obj.children) {
+          if (child instanceof THREE.Mesh && child.geometry !== undefined) {
             const edges = new THREE.EdgesGeometry(child.geometry);
             const line = new THREE.LineSegments(
               edges,
@@ -281,8 +461,6 @@ export class Viewer {
           }
         }
       }
-    }
-    if (ViewerConfig.showEdges) {
       this.scene.add(this.lineSegments);
     }
     if (!this.axisHelper) {
@@ -299,22 +477,720 @@ export class Viewer {
   }
 
   initControls() {
-    this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this._isNavigating = false;
     this._hasCameraMoved = false;
 
-    this.controls.addEventListener('start', () => {
+    this.setupControls(this.navigationStyle);
+
+    // Dynamic capture phase on pointerdown to configure controls per navigation style & modifiers
+    this.onPointerDownCaptureHandler = this.onPointerDownCapture.bind(this);
+    this.renderer.domElement.addEventListener('pointerdown', this.onPointerDownCaptureHandler, { capture: true });
+
+    // Keyboard modifier tracking for visual cursor updates and smooth pan/rotate
+    this.onKeyDownHandler = this.onKeyDown.bind(this);
+    this.onKeyUpHandler = this.onKeyUp.bind(this);
+    this.onBlurHandler = () => this.resetModifiers();
+    this.onFocusHandler = () => this.resetModifiers();
+    this.onVisibilityChangeHandler = () => {
+      if (typeof document !== 'undefined' && document.hidden) {
+        this.resetModifiers();
+      }
+    };
+    window.addEventListener('keydown', this.onKeyDownHandler);
+    window.addEventListener('keyup', this.onKeyUpHandler);
+    window.addEventListener('blur', this.onBlurHandler);
+    window.addEventListener('focus', this.onFocusHandler);
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', this.onVisibilityChangeHandler);
+    }
+
+    this.applyNavigationStyle();
+  }
+
+  createOrbitDomProxy(domElement) {
+    let lastRealY = 0;
+    let virtualY = 0;
+    let isRotating = false;
+
+    const onPointerDown = (e) => {
+      if (this.isSectionGizmoHovered(e)) {
+        isRotating = false;
+        return;
+      }
+      // Check if this pointerdown initiates rotation in OrbitControls:
+      // orbit & touchpad: Left button without modifiers
+      // cad: Middle button with shift/left
+      // blender: Middle button without shift
+      isRotating = (e.button === 0 && !e.shiftKey && !e.ctrlKey && !e.metaKey && (this.navigationStyle === 'orbit' || this.navigationStyle === 'touchpad')) ||
+                   (e.button === 1 && (e.shiftKey || (e.buttons & 1)) && this.navigationStyle === 'cad') ||
+                   (e.button === 1 && !e.shiftKey && this.navigationStyle === 'blender');
+      lastRealY = e.clientY;
+      virtualY = e.clientY;
+    };
+
+    const onPointerUp = () => {
+      isRotating = false;
+    };
+
+    domElement.addEventListener('pointerdown', onPointerDown, { capture: true });
+    window.addEventListener('pointerup', onPointerUp, { capture: true });
+
+    this._orbitDomCleanup = () => {
+      domElement.removeEventListener('pointerdown', onPointerDown, { capture: true });
+      window.removeEventListener('pointerup', onPointerUp, { capture: true });
+      if (this._orbitMoveWrappers) {
+        this._orbitMoveWrappers.clear();
+      }
+    };
+
+    if (!this._orbitMoveWrappers) {
+      this._orbitMoveWrappers = new Map();
+    }
+
+    return new Proxy(domElement, {
+      get: (target, prop) => {
+        if (prop === 'addEventListener') {
+          return (type, listener, options) => {
+            if (type === 'pointermove') {
+              const wrappedListener = (e) => {
+                if (this.invertY && isRotating) {
+                  const dy = e.clientY - lastRealY;
+                  lastRealY = e.clientY;
+                  virtualY -= dy;
+                  const proxiedEvent = new Proxy(e, {
+                    get(t, p) {
+                      if (p === 'clientY') return virtualY;
+                      const val = t[p];
+                      return typeof val === 'function' ? val.bind(t) : val;
+                    }
+                  });
+                  return listener(proxiedEvent);
+                } else {
+                  lastRealY = e.clientY;
+                  virtualY = e.clientY;
+                  return listener(e);
+                }
+              };
+              this._orbitMoveWrappers.set(listener, wrappedListener);
+              return target.addEventListener(type, wrappedListener, options);
+            }
+            return target.addEventListener(type, listener, options);
+          };
+        }
+        if (prop === 'removeEventListener') {
+          return (type, listener, options) => {
+            if (type === 'pointermove' && this._orbitMoveWrappers.has(listener)) {
+              const wrapped = this._orbitMoveWrappers.get(listener);
+              this._orbitMoveWrappers.delete(listener);
+              return target.removeEventListener(type, wrapped, options);
+            }
+            return target.removeEventListener(type, listener, options);
+          };
+        }
+        const val = target[prop];
+        return typeof val === 'function' ? val.bind(target) : val;
+      }
+    });
+  }
+
+  setupControls(style) {
+    const prevTarget = this.controls ? this.controls.target.clone() : new THREE.Vector3(0, 0, 0);
+    if (this._orbitDomCleanup) {
+      try {
+        this._orbitDomCleanup();
+      } catch (_) {}
+      this._orbitDomCleanup = null;
+    }
+    if (this.controls) {
+      try {
+        this.controls.dispose();
+      } catch (_) {}
+      this.controls = null;
+    }
+
+    const isTrackballType = (style === 'trackball' || style === 'touchpad');
+    if (isTrackballType) {
+      this.controls = new TrackballControls(this.camera, this.renderer.domElement);
+      this.controls.rotateSpeed = 2.5;
+      this.controls.zoomSpeed = 1.2;
+      this.controls.panSpeed = 0.8;
+      this.controls.staticMoving = false;
+      this.controls.dynamicDampingFactor = 0.2;
+      this.controls.keys = []; // Disable keyboard override (A, S, D)
+      this.controls.target.copy(prevTarget);
+
+      // Invert vertical rotation (pitch) if method exists on controls
+      if (this.invertY && typeof this.controls._getMouseOnCircle === 'function') {
+        const origGetMouseOnCircle = this.controls._getMouseOnCircle.bind(this.controls);
+        this.controls._getMouseOnCircle = (pageX, pageY) => {
+          const v = origGetMouseOnCircle(pageX, pageY);
+          v.y = -v.y;
+          return v;
+        };
+      }
+
+      if (typeof this.controls.handleResize === 'function') {
+        this.controls.handleResize();
+      }
+    } else {
+      // Re-align camera.up strictly to world Z-axis (0, 0, 1) and level horizon
+      this.camera.up.set(0, 0, 1);
+      this.camera.lookAt(prevTarget);
+
+      const domProxy = this.createOrbitDomProxy(this.renderer.domElement);
+      this.controls = new OrbitControls(this.camera, domProxy);
+      this.controls.enableDamping = true;
+      this.controls.dampingFactor = 0.08;
+      this.controls.screenSpacePanning = true;
+      this.controls.zoomToCursor = true;
+      this.controls.target.copy(prevTarget);
+      this.controls.update();
+    }
+
+    this.attachControlsEvents(this.controls);
+  }
+
+  attachControlsEvents(controls) {
+    if (!controls) return;
+    controls.addEventListener('start', () => {
       this._isNavigating = true;
+      this._lastCameraMoveTime = performance.now();
+      if (typeof this.onNavigationChange === 'function') {
+        this.onNavigationChange(true);
+      }
     });
-    this.controls.addEventListener('change', () => {
+    controls.addEventListener('change', () => {
       this._hasCameraMoved = true;
+      this._lastCameraMoveTime = performance.now();
     });
-    this.controls.addEventListener('end', () => {
+    controls.addEventListener('end', () => {
       setTimeout(() => {
         this._isNavigating = false;
         this._hasCameraMoved = false;
-      }, 100);
+        if (typeof this.onNavigationChange === 'function') {
+          this.onNavigationChange(false);
+        }
+      }, 60);
     });
+  }
+
+  setNavigationStyle(style) {
+    if (!['orbit', 'touchpad', 'cad', 'blender', 'trackball'].includes(style)) {
+      style = 'orbit';
+    }
+    const isTrackballNow = (style === 'trackball' || style === 'touchpad');
+    const wasTrackball = (this.controls instanceof TrackballControls);
+
+    this.navigationStyle = style;
+    try {
+      localStorage.setItem('ondsel_nav_style', style);
+      if (style === 'trackball') {
+        localStorage.setItem('ondsel_nav_style_explicit_trackball', 'true');
+      } else {
+        localStorage.removeItem('ondsel_nav_style_explicit_trackball');
+      }
+    } catch (_) {}
+
+    if (isTrackballNow !== wasTrackball || !this.controls) {
+      this.setupControls(style);
+    } else if (!isTrackballNow) {
+      // When staying in OrbitControls, re-ensure level horizon with Z-up
+      this.camera.up.set(0, 0, 1);
+      this.camera.lookAt(this.controls.target);
+      this.controls.update();
+    }
+
+    this.applyNavigationStyle();
+    this.updateCursor();
+    if (this.onNavigationStyleChangedCallback) {
+      this.onNavigationStyleChangedCallback(style);
+    }
+  }
+
+  setInvertY(invertY) {
+    this.invertY = !!invertY;
+    try {
+      localStorage.setItem('ondsel_invert_y_v2', this.invertY ? 'true' : 'false');
+    } catch (_) {}
+    if (this.controls instanceof TrackballControls) {
+      this.setupControls(this.navigationStyle);
+      this.applyNavigationStyle();
+    }
+  }
+
+  getControlsAction(desiredAction, isShift) {
+    if (!this.controls) return null;
+    const isOrbit = !(this.controls instanceof TrackballControls);
+
+    if (desiredAction === 'PAN') {
+      // In OrbitControls, MOUSE.ROTATE + shiftKey automatically switches to PAN internally,
+      // and MOUSE.PAN + shiftKey switches to ROTATE.
+      // In TrackballControls, MOUSE.PAN directly maps to PAN without Shift inversion.
+      if (isOrbit) {
+        return isShift ? THREE.MOUSE.ROTATE : THREE.MOUSE.PAN;
+      } else {
+        return THREE.MOUSE.PAN;
+      }
+    }
+    if (desiredAction === 'ROTATE') {
+      // In OrbitControls, MOUSE.PAN + shiftKey automatically switches to ROTATE internally.
+      // In TrackballControls, MOUSE.ROTATE always rotates regardless of shiftKey.
+      if (isOrbit) {
+        return isShift ? THREE.MOUSE.PAN : THREE.MOUSE.ROTATE;
+      } else {
+        return THREE.MOUSE.ROTATE;
+      }
+    }
+    if (desiredAction === 'DOLLY') {
+      return THREE.MOUSE.DOLLY;
+    }
+    return null;
+  }
+
+  applyNavigationStyle() {
+    if (!this.controls) return;
+    const style = this.navigationStyle || 'orbit';
+    const isMeasuring = this.measurementTool && this.measurementTool.isActive;
+
+    if (this.controls instanceof TrackballControls) {
+      this.controls.noRotate = false;
+      this.controls.noPan = false;
+      this.controls.noZoom = false;
+    } else {
+      this.controls.enableRotate = true;
+      this.controls.enablePan = true;
+      this.controls.enableZoom = true;
+    }
+
+    if (style === 'trackball') {
+      if (isMeasuring) {
+        this.controls.mouseButtons = {
+          LEFT: -1,
+          MIDDLE: THREE.MOUSE.DOLLY,
+          RIGHT: THREE.MOUSE.PAN
+        };
+      } else {
+        this.controls.mouseButtons = {
+          LEFT: THREE.MOUSE.ROTATE,
+          MIDDLE: THREE.MOUSE.DOLLY,
+          RIGHT: THREE.MOUSE.PAN
+        };
+      }
+    } else if (style === 'touchpad') {
+      if (this.controls instanceof TrackballControls) {
+        this.controls.noRotate = true;
+        this.controls.noPan = true;
+        this.controls.noZoom = false;
+        this.controls.mouseButtons = {
+          LEFT: -1,
+          MIDDLE: THREE.MOUSE.DOLLY,
+          RIGHT: -1
+        };
+      } else {
+        this.controls.enableRotate = false;
+        this.controls.enablePan = false;
+        this.controls.enableZoom = true;
+        this.controls.mouseButtons = {
+          LEFT: null,
+          MIDDLE: THREE.MOUSE.DOLLY,
+          RIGHT: null
+        };
+      }
+    } else if (style === 'orbit') {
+      if (isMeasuring) {
+        this.controls.mouseButtons = {
+          LEFT: null,
+          MIDDLE: THREE.MOUSE.DOLLY,
+          RIGHT: THREE.MOUSE.ROTATE
+        };
+      } else {
+        this.controls.mouseButtons = {
+          LEFT: THREE.MOUSE.ROTATE,
+          MIDDLE: THREE.MOUSE.PAN,
+          RIGHT: THREE.MOUSE.PAN
+        };
+      }
+    } else if (style === 'cad') {
+      this.controls.mouseButtons = {
+        LEFT: null,
+        MIDDLE: THREE.MOUSE.PAN,
+        RIGHT: THREE.MOUSE.ROTATE
+      };
+    } else if (style === 'blender') {
+      this.controls.mouseButtons = {
+        LEFT: null,
+        MIDDLE: THREE.MOUSE.ROTATE,
+        RIGHT: THREE.MOUSE.PAN
+      };
+    }
+  }
+
+  isSectionGizmoHovered(event = null) {
+    if (!this.sectionActive || !this.sectionShowGizmo || !this.sectionTransformControl) {
+      return false;
+    }
+    if (this._isDraggingSectionPlane || this.sectionTransformControl.dragging) {
+      return true;
+    }
+    // Only left-clicks (button 0 or undefined) can drag the section gizmo.
+    // Right-clicks (button 2) and middle-clicks (button 1) are always for camera navigation or context menu.
+    if (event && event.button !== undefined && event.button !== 0) {
+      return false;
+    }
+    if (this.sectionTransformControl.axis !== null) {
+      return true;
+    }
+    if (event && this.renderer && this.renderer.domElement && typeof this.sectionTransformControl.pointerHover === 'function') {
+      const rect = this.renderer.domElement.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        const pointer = {
+          x: ((event.clientX - rect.left) / rect.width) * 2 - 1,
+          y: -((event.clientY - rect.top) / rect.height) * 2 + 1,
+          button: event.button !== undefined ? event.button : 0
+        };
+        this.sectionTransformControl.pointerHover(pointer);
+        if (this.sectionTransformControl.axis !== null) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  onPointerDownCapture(event) {
+    if (!this.controls) return;
+
+    // Check if the user is clicking directly on the Section Cutting Gizmo
+    const isGizmoClick = this.isSectionGizmoHovered(event);
+    if (isGizmoClick) {
+      this.isPointerDown = true;
+      this._isDraggingSectionPlane = true;
+      // Disable camera controls completely for this pointerdown so Orbit/Trackball cannot rotate or pan!
+      this.controls.enabled = false;
+      if (this.controls.enableRotate !== undefined) this.controls.enableRotate = false;
+      if (this.controls.enablePan !== undefined) this.controls.enablePan = false;
+      if (this.controls.mouseButtons) {
+        this.controls.mouseButtons.LEFT = -1;
+      }
+      if (this.sectionTransformControl) {
+        this.sectionTransformControl.enabled = true;
+      }
+      return;
+    }
+
+    // The user clicked outside the section gizmo (camera navigation or model interaction).
+    // Temporarily disable TransformControls so it does not capture the pointer or fight camera navigation.
+    if (this.sectionTransformControl && !this._isDraggingSectionPlane) {
+      this.sectionTransformControl.enabled = false;
+    }
+
+    const style = this.navigationStyle || 'orbit';
+    const isMeasuring = this.measurementTool && this.measurementTool.isActive;
+    const isShift = !!event.shiftKey;
+    const isAlt = !!event.altKey;
+
+    this.isShiftDown = isShift;
+    this.isAltDown = isAlt;
+    this.isPointerDown = true;
+
+    if (this.controls instanceof TrackballControls) {
+      if (style === 'touchpad') {
+        this.controls.noRotate = true;
+        this.controls.noPan = true;
+        this.controls.noZoom = false;
+      } else {
+        this.controls.noRotate = false;
+        this.controls.noPan = false;
+        this.controls.noZoom = false;
+      }
+    } else if (style === 'touchpad') {
+      this.controls.enableRotate = false;
+      this.controls.enablePan = false;
+      this.controls.enableZoom = true;
+    } else {
+      this.controls.enableRotate = true;
+      this.controls.enablePan = true;
+      this.controls.enableZoom = true;
+    }
+
+    if (style === 'trackball') {
+      if (isMeasuring) {
+        this.controls.mouseButtons.LEFT = -1;
+      } else {
+        if (event.button === 0) {
+          // Left Drag: Rotate (without Shift) / Pan (with Shift)
+          this.controls.mouseButtons.LEFT = this.getControlsAction(isShift ? 'PAN' : 'ROTATE', isShift);
+        } else if (event.button === 2) {
+          // Right Drag: Always Pan regardless of Shift state
+          this.controls.mouseButtons.RIGHT = this.getControlsAction('PAN', isShift);
+        } else if (event.button === 1) {
+          this.controls.mouseButtons.MIDDLE = THREE.MOUSE.DOLLY;
+        }
+      }
+    } else if (style === 'touchpad') {
+      // In touchpad mode, rotation & panning are handled with infinite 360° rotation in onPointerMove
+      if (this.controls instanceof TrackballControls) {
+        this.controls.noRotate = true;
+        this.controls.noPan = true;
+        this.controls.noZoom = false;
+        this.controls.mouseButtons.LEFT = -1;
+        this.controls.mouseButtons.RIGHT = -1;
+      } else {
+        this.controls.mouseButtons.LEFT = null;
+        this.controls.mouseButtons.RIGHT = null;
+      }
+      if (event.button === 0 && (isAlt || isShift)) {
+        event.preventDefault();
+      } else if (event.button === 2) {
+        event.preventDefault();
+      }
+    } else if (style === 'orbit') {
+      if (isMeasuring) {
+        if (event.button === 0) {
+          if (isShift) {
+            this.controls.mouseButtons.LEFT = this.getControlsAction('PAN', isShift);
+          } else if (isAlt) {
+            this.controls.mouseButtons.LEFT = this.getControlsAction('ROTATE', isShift);
+          } else {
+            this.controls.mouseButtons.LEFT = null;
+          }
+        } else if (event.button === 2) {
+          this.controls.mouseButtons.RIGHT = this.getControlsAction('ROTATE', isShift);
+        }
+      } else {
+        this.controls.mouseButtons.LEFT = this.getControlsAction(isShift ? 'PAN' : 'ROTATE', isShift);
+        this.controls.mouseButtons.RIGHT = this.getControlsAction('PAN', isShift);
+        this.controls.mouseButtons.MIDDLE = this.getControlsAction(isShift ? 'ROTATE' : 'PAN', isShift);
+      }
+    } else if (style === 'cad') {
+      if (event.button === 0) {
+        if (event.buttons & 4) {
+          this.controls.mouseButtons.MIDDLE = this.getControlsAction('ROTATE', isShift);
+        } else {
+          this.controls.mouseButtons.LEFT = null;
+        }
+      } else if (event.button === 1) {
+        const wantsRotate = isShift || event.ctrlKey || (event.buttons & 1);
+        this.controls.mouseButtons.MIDDLE = this.getControlsAction(wantsRotate ? 'ROTATE' : 'PAN', isShift);
+      }
+    } else if (style === 'blender') {
+      if (event.button === 0) {
+        this.controls.mouseButtons.LEFT = null;
+      } else if (event.button === 1) {
+        this.controls.mouseButtons.MIDDLE = this.getControlsAction(isShift ? 'PAN' : 'ROTATE', isShift);
+      }
+    }
+  }
+
+  resetModifiers() {
+    this.isShiftDown = false;
+    this.isAltDown = false;
+    this.isPointerDown = false;
+    this.lastPointerPos = null;
+    if (typeof this.onModifierChange === 'function') {
+      this.onModifierChange(false);
+    }
+    this.updateCursor();
+  }
+
+  onKeyDown(event) {
+    if (event.key === 'Shift') {
+      this.isShiftDown = true;
+      this.lastPointerPos = null;
+      this.updateCursor();
+      if (typeof this.onModifierChange === 'function') {
+        this.onModifierChange(true);
+      }
+    } else if (event.key === 'Alt') {
+      this.isAltDown = true;
+      this.lastPointerPos = null;
+      this.updateCursor();
+      if (typeof this.onModifierChange === 'function') {
+        this.onModifierChange(true);
+      }
+      if (this.isPointerOver) {
+        event.preventDefault(); // Stop browser / window manager Alt menu when over canvas
+      }
+    } else if (event.key === 'Escape') {
+      this.resetModifiers();
+    }
+  }
+
+  onKeyUp(event) {
+    if (event.key === 'Shift') {
+      this.isShiftDown = false;
+      this.lastPointerPos = null;
+      this.updateCursor();
+      if (typeof this.onModifierChange === 'function') {
+        this.onModifierChange(this.isShiftDown || this.isAltDown);
+      }
+    } else if (event.key === 'Alt') {
+      this.isAltDown = false;
+      this.lastPointerPos = null;
+      this.updateCursor();
+      if (typeof this.onModifierChange === 'function') {
+        this.onModifierChange(this.isShiftDown || this.isAltDown);
+      }
+    }
+    this.clearNavigationTimeout();
+  }
+
+  clearNavigationTimeout() {
+    if (this._navTimeout) clearTimeout(this._navTimeout);
+    this._navTimeout = setTimeout(() => {
+      this._isNavigating = false;
+      this._hasCameraMoved = false;
+      if (typeof this.onNavigationChange === 'function') {
+        this.onNavigationChange(false);
+      }
+    }, 100);
+  }
+
+  panCamera(dx, dy) {
+    if (!this.camera || !this.controls || (dx === 0 && dy === 0)) return;
+    if (this._blockPan) {
+      this._blockPan = false;
+      return;
+    }
+    const cam = this.camera;
+    const target = this.controls.target;
+    const eye = cam.position.clone().sub(target);
+    const targetDistance = eye.length();
+
+    let factorX, factorY;
+    if (cam.isOrthographicCamera) {
+      factorX = (cam.right - cam.left) / (cam.zoom * (this.width || window.innerWidth));
+      factorY = (cam.top - cam.bottom) / (cam.zoom * (this.height || window.innerHeight));
+    } else {
+      const halfHeight = Math.tan(THREE.MathUtils.degToRad(cam.fov * 0.5)) * targetDistance;
+      const halfWidth = halfHeight * cam.aspect;
+      factorX = (2 * halfWidth) / (this.width || window.innerWidth);
+      factorY = (2 * halfHeight) / (this.height || window.innerHeight);
+    }
+
+    const right = new THREE.Vector3().setFromMatrixColumn(cam.matrix, 0).normalize();
+    const up = new THREE.Vector3().setFromMatrixColumn(cam.matrix, 1).normalize();
+
+    const panOffset = new THREE.Vector3()
+      .addScaledVector(right, -dx * factorX)
+      .addScaledVector(up, dy * factorY);
+
+    cam.position.add(panOffset);
+    target.add(panOffset);
+    if (this.controls instanceof TrackballControls && this.controls._eye) {
+      this.controls._eye.subVectors(cam.position, target);
+    }
+    this.controls.update();
+  }
+
+  rotateCamera(dx, dy, curX, curY) {
+    if (!this.camera || (dx === 0 && dy === 0)) return;
+    const cam = this.camera;
+    const target = this.controls ? this.controls.target : new THREE.Vector3(0, 0, 0);
+
+    const w = this.width || window.innerWidth;
+    const h = this.height || window.innerHeight;
+    const rect = this.renderer?.domElement?.getBoundingClientRect() || { left: 0, top: 0, width: w, height: h };
+
+    const cX = (curX !== undefined && curX !== null) ? curX : (rect.left + w / 2);
+    const cY = (curY !== undefined && curY !== null) ? curY : (rect.top + h / 2);
+
+    // FreeCAD normalized screen coordinates in [-1, 1], where center is (0, 0)
+    const x2 = ((cX - rect.left) / w) * 2 - 1;
+    const y2 = -(((cY - rect.top) / h) * 2 - 1);
+
+    const x1 = (((cX - dx) - rect.left) / w) * 2 - 1;
+    const y1 = -((((cY - dy) - rect.top) / h) * 2 - 1);
+
+    // FreeCAD FCSphereSheetProjector (radius = 0.8)
+    const R = 0.8;
+    const meetDist = R * Math.SQRT1_2; // 0.8 * cos(45 deg) = 0.5656854
+    const hyperbVal = (R * R) * 0.5; // 0.32
+
+    const projectSphereSheet = (px, py) => {
+      const d = Math.hypot(px, py);
+      let z = 0;
+      if (d < meetDist) {
+        z = Math.sqrt(Math.max(0, R * R - d * d));
+      } else {
+        z = hyperbVal / (d > 1e-4 ? d : 1e-4);
+      }
+      return new THREE.Vector3(px, py, z);
+    };
+
+    const p1 = projectSphereSheet(x1, y1);
+    const p2 = projectSphereSheet(x2, y2);
+
+    // Rotation from p1 to p2 in view coordinates (FreeCAD SbRotation(p1, p2))
+    const cross = new THREE.Vector3().crossVectors(p1, p2);
+    const len = cross.length();
+    const dot = p1.dot(p2);
+    const lenProduct = p1.length() * p2.length();
+
+    if (len < 1e-7 || lenProduct < 1e-7) return;
+
+    const axisView = cross.divideScalar(len);
+    const cosAngle = Math.max(-1, Math.min(1, dot / lenProduct));
+    const sensitivity = 2.0; // FreeCAD default sensitivity
+    let angle = Math.acos(cosAngle) * sensitivity;
+
+    // FreeCAD NavigationStyle::spinInternal: r.invert()
+    angle = -angle;
+
+    // Invert vertical pitch if invertY setting is active
+    if (this.invertY) {
+      axisView.x = -axisView.x;
+    }
+
+    // Convert view-space rotation axis to world space using camera orientation
+    const axisWorld = axisView.applyQuaternion(cam.quaternion).normalize();
+    const qWorld = new THREE.Quaternion().setFromAxisAngle(axisWorld, angle);
+
+    // FreeCAD: camera->orientation = rotation * camera->orientation
+    cam.quaternion.premultiply(qWorld);
+
+    // FreeCAD: reposition camera so rotationCenter stays in place
+    const offset = cam.position.clone().sub(target);
+    offset.applyQuaternion(qWorld);
+    cam.position.copy(target).add(offset);
+
+    // Update cam.up to preserve orthogonal coordinate system
+    cam.up.set(0, 1, 0).applyQuaternion(cam.quaternion).normalize();
+
+    cam.updateMatrix();
+    cam.updateMatrixWorld();
+
+    if (this.controls instanceof TrackballControls && this.controls._eye) {
+      this.controls._eye.subVectors(cam.position, target);
+    }
+    if (this.controls && typeof this.controls.update === 'function') {
+      this.controls.update();
+    }
+  }
+
+  updateCursor() {
+    const dom = this.renderer?.domElement;
+    if (!dom) return;
+    const isMeasuring = this.measurementTool && this.measurementTool.isActive;
+    const style = this.navigationStyle || 'touchpad';
+
+    if (style === 'touchpad') {
+      if (this.isShiftDown) {
+        dom.style.cursor = 'move';
+      } else if (this.isAltDown) {
+        dom.style.cursor = 'grab';
+      } else if (isMeasuring) {
+        dom.style.cursor = 'crosshair';
+      } else {
+        dom.style.cursor = 'default';
+      }
+    } else {
+      if (isMeasuring) {
+        dom.style.cursor = (this.isShiftDown || this.isAltDown) ? 'grab' : 'crosshair';
+      } else {
+        dom.style.cursor = 'default';
+      }
+    }
   }
 
   addAxesHelper() {
@@ -330,20 +1206,197 @@ export class Viewer {
     }
   }
 
+  initPivotIndicator() {
+    if (this.pivotIndicator) {
+      this.scene.remove(this.pivotIndicator);
+      this.pivotIndicator = null;
+    }
+
+    const group = new THREE.Group();
+    group.name = 'PivotIndicator';
+    group.userData.isHelper = true;
+
+    // 1. Semi-transparent CAD red sphere
+    const sphereGeo = new THREE.SphereGeometry(1, 32, 24);
+    const sphereMat = new THREE.MeshBasicMaterial({
+      color: 0xff2a2a,
+      transparent: true,
+      opacity: 0.82,
+      depthTest: false,
+      depthWrite: false,
+      toneMapped: false
+    });
+    const sphereMesh = new THREE.Mesh(sphereGeo, sphereMat);
+    sphereMesh.renderOrder = 99998;
+    sphereMesh.userData.isHelper = true;
+    group.add(sphereMesh);
+
+    // 2. High-contrast white center dot for exact optical center
+    const coreGeo = new THREE.SphereGeometry(0.24, 16, 12);
+    const coreMat = new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      transparent: true,
+      opacity: 0.95,
+      depthTest: false,
+      depthWrite: false,
+      toneMapped: false
+    });
+    const coreMesh = new THREE.Mesh(coreGeo, coreMat);
+    coreMesh.renderOrder = 99999;
+    coreMesh.userData.isHelper = true;
+    group.add(coreMesh);
+
+    group.visible = false;
+    this.pivotIndicator = group;
+    this.scene.add(this.pivotIndicator);
+  }
+
+  isPivotIndicatorVisible() {
+    // 1. Permanent display if user toggled "Show pivot always"
+    if (this.showPivotAlways) return true;
+
+    // 2. Active flash (after double-click or context menu "Set pivot here")
+    if (this._pivotFlashActive) return true;
+
+    // 3. Movement or Rotation modifiers active (Shift = Pan/Move mode, Alt = Rotate/Giro mode)
+    // Always visible as long as the mode is active, even if cursor/camera is completely stationary!
+    if (this.isShiftDown || this.isAltDown) return true;
+
+    // 4. Mouse button held down on viewport (drag/gesture in progress, even if paused)
+    if (this.isPointerDown) return true;
+
+    // 5. Controls actively navigating or camera in motion (including inertia/damping)
+    if (this._isNavigating) return true;
+    if (this._lastCameraMoveTime && (performance.now() - this._lastCameraMoveTime < 140)) {
+      return true;
+    }
+
+    return false;
+  }
+
+  setShowPivotAlways(show) {
+    this.showPivotAlways = !!show;
+    try {
+      localStorage.setItem('ondsel_show_pivot_always', this.showPivotAlways ? 'true' : 'false');
+    } catch (_) {}
+    if (this.pivotIndicator) {
+      this.pivotIndicator.visible = this.isPivotIndicatorVisible();
+    }
+  }
+
+  flashPivotIndicator(duration = 900) {
+    this._pivotFlashActive = true;
+    if (this._pivotFlashTimer) clearTimeout(this._pivotFlashTimer);
+    this._pivotFlashTimer = setTimeout(() => {
+      this._pivotFlashActive = false;
+      this._pivotFlashTimer = null;
+    }, duration);
+  }
+
+  setPivotPoint(point, flashIndicator = true) {
+    if (!this.controls || !this.camera || !point) return;
+
+    this.controls.target.copy(point);
+
+    if (this.controls instanceof TrackballControls) {
+      if (this.controls._eye) {
+        this.controls._eye.subVectors(this.camera.position, this.controls.target);
+      }
+    }
+
+    if (typeof this.controls.update === 'function') {
+      this.controls.update();
+    }
+
+    if (flashIndicator) {
+      this.flashPivotIndicator(900);
+    }
+  }
+
+  updatePivotIndicator() {
+    if (!this.pivotIndicator || !this.controls || !this.camera) return;
+
+    const shouldShow = this.isPivotIndicatorVisible();
+    this.pivotIndicator.visible = shouldShow;
+
+    if (!shouldShow) return;
+
+    const target = this.controls.target;
+    this.pivotIndicator.position.copy(target);
+
+    // Constant screen size regardless of zoom/camera distance (~22-26px diameter)
+    let worldRadius;
+    if (this.camera.isOrthographicCamera) {
+      const orthoHeight = (this.camera.top - this.camera.bottom) / this.camera.zoom;
+      worldRadius = orthoHeight * 0.014;
+    } else {
+      const dist = this.camera.position.distanceTo(target);
+      const fovRad = THREE.MathUtils.degToRad(this.camera.fov);
+      const viewHeightAtTarget = 2.0 * Math.tan(fovRad * 0.5) * dist;
+      worldRadius = viewHeightAtTarget * 0.014;
+    }
+
+    const safeRadius = Math.max(worldRadius, 0.0001);
+    this.pivotIndicator.scale.set(safeRadius, safeRadius, safeRadius);
+  }
+
+  onDblClick(event) {
+    if (!this.renderer || !this.renderer.domElement || !this.camera || !this.controls) return;
+    if (event.button !== 0) return;
+    if (this._isDraggingSectionPlane) return;
+    if (this.measurementTool && this.measurementTool.isActive) return;
+
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    const pointer = new THREE.Vector2(
+      ((event.clientX - rect.left) / rect.width) * 2 - 1,
+      -((event.clientY - rect.top) / rect.height) * 2 + 1
+    );
+
+    this.raycaster.setFromCamera(pointer, this.camera);
+    let hitPoint = null;
+
+    if (this.obj) {
+      const intersects = this.raycaster.intersectObject(this.obj, true);
+      for (const hit of intersects) {
+        if (hit.object && this.isMeshVisibleInView(hit.object)) {
+          if (this.sectionActive && this.sectionPlane) {
+            if (this.sectionPlane.distanceToPoint(hit.point) < -0.005) {
+              continue;
+            }
+          }
+          hitPoint = hit.point;
+          break;
+        }
+      }
+    }
+
+    if (hitPoint) {
+      this.setPivotPoint(hitPoint, true);
+    } else {
+      const bounds = this.getModelBounds();
+      if (bounds && bounds.center) {
+        this.setPivotPoint(bounds.center, true);
+      }
+    }
+  }
+
   fitCameraToObjects() {
     if (this.selectedObjs.length > 0) {
       const validObjects = this.selectedObjs.map(o => o.object3d).filter(Boolean);
       if (validObjects.length > 0) {
         fitCameraToSelection(this.camera, this.controls, validObjects);
+        this.flashPivotIndicator(900);
         return;
       }
     }
     if (this.obj) {
       fitCameraToSelection(this.camera, this.controls, this.obj);
+      this.flashPivotIndicator(900);
     }
   }
 
   onPointerDown(event) {
+    this.isPointerDown = true;
     this.pointerDownPos = { x: event.clientX, y: event.clientY };
     this.pointerDownTime = performance.now();
     this.pointerDownButton = event.button;
@@ -352,20 +1405,124 @@ export class Viewer {
     if (event.button === 2) {
       this.rightPointerDownPos = { x: event.clientX, y: event.clientY };
       this.rightPointerDownTime = performance.now();
+      if (this.camera) {
+        this.cameraPosAtRightDown = this.camera.position.clone();
+        this.cameraQuatAtRightDown = this.camera.quaternion.clone();
+      }
+      this.rightPointerMoved = false;
     }
   }
 
   onPointerMove(event) {
+    if (this.sectionTransformControl && this.sectionActive && this.sectionShowGizmo && !this.sectionTransformControl.enabled) {
+      if (event.buttons === 0) {
+        this.sectionTransformControl.enabled = true;
+      }
+    }
+
+    if (this._isDraggingSectionPlane || (this.sectionTransformControl && this.sectionTransformControl.dragging)) {
+      return;
+    }
+
+    const curX = event.clientX;
+    const curY = event.clientY;
+
+    const dom = this.renderer?.domElement || this.viewport;
+    if (dom && this.pointer) {
+      const rect = dom.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        this.pointer.x = ((curX - rect.left) / rect.width) * 2 - 1;
+        this.pointer.y = -((curY - rect.top) / rect.height) * 2 + 1;
+      }
+    }
+
+    if (!this.lastPointerPos) {
+      this.lastPointerPos = { x: curX, y: curY };
+    }
+
+    const dx = curX - this.lastPointerPos.x;
+    const dy = curY - this.lastPointerPos.y;
+    this.lastPointerPos = { x: curX, y: curY };
+
     if (this.pointerDownPos) {
-      const dist = Math.hypot(event.clientX - this.pointerDownPos.x, event.clientY - this.pointerDownPos.y);
+      const dist = Math.hypot(curX - this.pointerDownPos.x, curY - this.pointerDownPos.y);
       if (dist > 5) {
         this.pointerMoved = true;
+      }
+    }
+
+    if (this.rightPointerDownPos) {
+      const rightDist = Math.hypot(curX - this.rightPointerDownPos.x, curY - this.rightPointerDownPos.y);
+      if (rightDist > 6) {
+        this.rightPointerMoved = true;
+      }
+    }
+
+    // Authoritative hardware modifier detection directly from active pointer event
+    const currentShift = typeof event.getModifierState === 'function' ? event.getModifierState('Shift') : !!event.shiftKey;
+    const currentAlt = typeof event.getModifierState === 'function' ? event.getModifierState('Alt') : !!event.altKey;
+    if (!this.isShiftDown && currentShift) {
+      this._blockPan = true;
+    }
+    if (this.isShiftDown !== currentShift || this.isAltDown !== currentAlt) {
+      this.isShiftDown = currentShift;
+      this.isAltDown = currentAlt;
+      if (typeof this.onModifierChange === 'function') {
+        this.onModifierChange(this.isShiftDown || this.isAltDown);
+      }
+      this.updateCursor();
+    }
+
+    // Touchpad Mode: Move pointer freely to Pan (Shift) or Rotate (Alt) without having to click!
+    // Also supports clicking and dragging (Alt + Left Drag, or Right Drag / Two-finger Drag)
+    if (this.navigationStyle === 'touchpad') {
+      if (this.isSectionGizmoHovered(event)) {
+        return;
+      }
+      const isShift = currentShift || (this.isPointerDown && this.isShiftDown);
+      const isAlt = currentAlt || (this.isPointerDown && this.isAltDown);
+      const isRightDrag = (event.buttons & 2) !== 0 || (this.isPointerDown && this.rightPointerMoved);
+
+      if (isShift && !isAlt && !isRightDrag) {
+        // Shift => PAN
+        this.panCamera(dx, dy);
+        if (!this._isNavigating) {
+          this._isNavigating = true;
+          if (typeof this.onNavigationChange === 'function') {
+            this.onNavigationChange(true);
+          }
+        }
+        this._hasCameraMoved = true;
+        this.clearNavigationTimeout();
+        return;
+      } else if ((isAlt && !isShift) || isRightDrag) {
+        // Alt (move or drag) OR Right-drag => ROTATE with FreeCAD FCSphereSheetProjector
+        this.rotateCamera(dx, dy, curX, curY);
+        if (!this._isNavigating) {
+          this._isNavigating = true;
+          if (typeof this.onNavigationChange === 'function') {
+            this.onNavigationChange(true);
+          }
+        }
+        this._hasCameraMoved = true;
+        this.clearNavigationTimeout();
+        return;
       }
     }
   }
 
   onPointerUp(event) {
-    if (this._isDraggingSectionPlane || (this.sectionTransformControl && (this.sectionTransformControl.dragging || this.sectionTransformControl.axis !== null))) {
+    this.isPointerDown = false;
+    if (this.sectionTransformControl && this.sectionActive && this.sectionShowGizmo) {
+      this.sectionTransformControl.enabled = true;
+    }
+    if (this._isDraggingSectionPlane || (this.sectionTransformControl && this.sectionTransformControl.dragging)) {
+      this._isDraggingSectionPlane = false;
+      if (this.controls) {
+        this.controls.enabled = true;
+        if (this.controls.state !== undefined) this.controls.state = -1;
+        if (this.controls._state !== undefined) this.controls._state = 0;
+      }
       return;
     }
     if (this.measurementTool && this.measurementTool.isActive) {
@@ -378,11 +1535,16 @@ export class Viewer {
     const dist = Math.hypot(event.clientX - pos.x, event.clientY - pos.y);
 
     // Ignore if camera orbit/pan drag or prolonged click (mantener)
-    if (dist > 5 || dt > 350 || this.pointerMoved || this._isNavigating || this._hasCameraMoved) {
+    if (dist > 5 || dt > 350 || this.pointerMoved || this._hasCameraMoved) {
       this.pointerDownPos = null;
       return;
     }
     this.pointerDownPos = null;
+
+    // Never select if Alt was held
+    if (this.isAltDown || event.altKey) {
+      return;
+    }
 
     this.handleCanvasClick(event);
   }
@@ -397,6 +1559,12 @@ export class Viewer {
     if (selectedMesh) {
       const modelObject3d = this.findModelObjectForThreeObject(selectedMesh);
       if (modelObject3d) {
+        if (!event.shiftKey && !event.ctrlKey) {
+          // If neither Shift nor Ctrl is held, single click clears previous selection if different
+          if (this.selectedObjs.length !== 1 || this.selectedObjs[0].uuid !== modelObject3d.uuid) {
+            this.clearSelection(false);
+          }
+        }
         this.selectGivenObject(modelObject3d, true);
       }
     } else {
@@ -409,30 +1577,40 @@ export class Viewer {
 
   onContextMenu(event) {
     event.preventDefault();
-    if (this._isDraggingSectionPlane || (this.sectionTransformControl && (this.sectionTransformControl.dragging || this.sectionTransformControl.axis !== null))) {
+    if (this.isShiftDown || this.isAltDown || event.shiftKey || event.altKey) {
       return;
     }
-    if (this.measurementTool && this.measurementTool.isActive) {
-      return;
-    }
-
-    // Never trigger context menu on left button hold or drag! Only allow intentional right click (button 2).
-    if (this.pointerDownButton !== 2 && event.button !== 2) {
+    if (this._isDraggingSectionPlane || (this.sectionTransformControl && this.sectionTransformControl.dragging)) {
       return;
     }
 
-    // If mouse was dragged to pan/orbit camera, do not open context menu
-    if (this._isNavigating || this._hasCameraMoved || this.pointerMoved) {
+    // Only allow intentional right click (button 2)
+    if (this.pointerDownButton !== undefined && this.pointerDownButton !== 2 && event.button !== 2) {
       return;
     }
 
+    // Check pointer travel distance: if dragged > 6px, user was rotating/panning
     const pos = this.rightPointerDownPos || this.pointerDownPos;
     if (pos) {
       const dist = Math.hypot(event.clientX - pos.x, event.clientY - pos.y);
-      if (dist > 5) return;
+      if (dist > 6) return;
     }
+    if (this.rightPointerMoved) {
+      return;
+    }
+
+    // Check if camera actually moved or rotated during the right button gesture
+    if (this.camera && this.cameraPosAtRightDown && this.cameraQuatAtRightDown) {
+      const posDelta = this.camera.position.distanceTo(this.cameraPosAtRightDown);
+      const rotDelta = this.camera.quaternion.angleTo(this.cameraQuatAtRightDown);
+      if (posDelta > 0.002 || rotDelta > 0.008) {
+        return; // Camera moved, user was rotating/panning!
+      }
+    }
+
+    // Ignore long holds (> 600ms)
     const dt = performance.now() - (this.rightPointerDownTime || this.pointerDownTime || 0);
-    if (dt > 500) return; // Ignore long hold
+    if (dt > 600) return;
 
     if (!this.renderer || !this.renderer.domElement || !this.camera) return;
     const rect = this.renderer.domElement.getBoundingClientRect();
@@ -442,13 +1620,29 @@ export class Viewer {
     const selectedMesh = this.raycastMesh(this.pointer);
     const modelObject = selectedMesh ? this.findModelObjectForThreeObject(selectedMesh) : null;
 
+    let hitPoint = null;
+    if (this.obj) {
+      this.raycaster.setFromCamera(this.pointer, this.camera);
+      const intersects = this.raycaster.intersectObject(this.obj, true);
+      for (const hit of intersects) {
+        if (hit.object && this.isMeshVisibleInView(hit.object)) {
+          if (this.sectionActive && this.sectionPlane) {
+            if (this.sectionPlane.distanceToPoint(hit.point) < -0.005) continue;
+          }
+          hitPoint = hit.point;
+          break;
+        }
+      }
+    }
+
     if (this.onContextMenuCallback) {
       this.onContextMenuCallback({
         event,
         clientX: event.clientX,
         clientY: event.clientY,
         modelObject,
-        selectedMesh
+        selectedMesh,
+        hitPoint
       });
     }
   }
@@ -468,17 +1662,13 @@ export class Viewer {
     if (this.model && this.model.objects) {
       const mo = this.findModelObjectForThreeObject(mesh);
       if (mo) {
-        if (mo.GetVisibility && !mo.GetVisibility()) return false;
         if (mo.object3d && mo.object3d.visible === false) return false;
+        if (mo.GetVisibility && !mo.GetVisibility()) return false;
 
-        let curMo = mo.parent;
-        while (curMo) {
-          if (curMo.GetVisibility && !curMo.GetVisibility()) return false;
-          curMo = curMo.parent;
-        }
-
-        // 3. If isolation is active, only the isolated object and its descendants are visible
-        if (this.isolatedObject) {
+        // 3. If isolation is active, only the isolated object(s) and their descendants are visible
+        if (this.isolatedObjects && this.isolatedObjects.size > 0) {
+          if (!this.isolatedObjects.has(mo.uuid)) return false;
+        } else if (this.isolatedObject) {
           const isTargetOrDescendant = (mo.uuid === this.isolatedObject.uuid) ||
             (this.isolatedObject.GetAllChildren && this.isolatedObject.GetAllChildren().some(c => c.uuid === mo.uuid));
           if (!isTargetOrDescendant) return false;
@@ -511,14 +1701,17 @@ export class Viewer {
     if (!threeObj || !this.model || !this.model.objects) return null;
     let curr = threeObj;
     while (curr && curr !== this.scene) {
-      for (const mo of this.model.objects) {
-        if (mo.object3d === curr || (mo.object3d && mo.object3d.uuid === curr.uuid)) {
-          return mo;
-        }
+      if (curr.userData && curr.userData.modelObject) {
+        return curr.userData.modelObject;
       }
       if (this.model.findObjectByMeshUuid) {
         const byUuid = this.model.findObjectByMeshUuid(curr.uuid);
         if (byUuid) return byUuid;
+      }
+      for (const mo of this.model.objects) {
+        if (mo.object3d === curr || (mo.object3d && mo.object3d.uuid === curr.uuid)) {
+          return mo;
+        }
       }
       curr = curr.parent;
     }
@@ -569,6 +1762,7 @@ export class Viewer {
     if (!isCurrentlySelected) {
       this.applyHighlightToModelObject(modelObject3d, true);
       this.selectedObjs.push(modelObject3d);
+      this.lastSelectedObject = modelObject3d;
     } else {
       this.applyHighlightToModelObject(modelObject3d, false);
       const index = this.selectedObjs.findIndex(o => o.uuid === modelObject3d.uuid);
@@ -579,6 +1773,7 @@ export class Viewer {
     if (triggerObjectClickEvent && this.onModelClickCallback) {
       this.onModelClickCallback(modelObject3d);
     }
+    this.notifySelectionChange();
   }
 
   clearSelection(triggerCallback = true) {
@@ -589,6 +1784,67 @@ export class Viewer {
       }
     }
     this.selectedObjs = [];
+    this.lastSelectedObject = null;
+    this.notifySelectionChange();
+  }
+
+  notifySelectionChange() {
+    if (this._selectionCallbacks) {
+      const snapshot = [...this.selectedObjs];
+      this._selectionCallbacks.forEach(cb => {
+        try {
+          cb(snapshot);
+        } catch (e) {
+          console.error('[Viewer] Selection callback error:', e);
+        }
+      });
+    }
+  }
+
+  onSelectionChange(callback) {
+    if (!this._selectionCallbacks) {
+      this._selectionCallbacks = [];
+    }
+    this._selectionCallbacks.push(callback);
+    return () => {
+      this._selectionCallbacks = this._selectionCallbacks.filter(cb => cb !== callback);
+    };
+  }
+
+  getSelectedObjects() {
+    return this.selectedObjs ? [...this.selectedObjs] : [];
+  }
+
+  getSelectedMeshes() {
+    const meshes = [];
+    const processed = new Set();
+    const collect = (obj) => {
+      if (!obj || processed.has(obj)) return;
+      processed.add(obj);
+      if (obj.meshes && obj.meshes.length > 0) {
+        for (const m of obj.meshes) {
+          if (m && m.isMesh) meshes.push(m);
+        }
+      }
+      if (obj.object3d) {
+        obj.object3d.traverse(node => {
+          if (node && node.isMesh && !meshes.includes(node)) {
+            meshes.push(node);
+          }
+        });
+      }
+      if (obj.children && obj.children.length > 0) {
+        for (const child of obj.children) {
+          collect(child);
+        }
+      }
+    };
+    if (this.selectedObjs) {
+      for (const obj of this.selectedObjs) {
+        collect(obj);
+      }
+    }
+    return [...new Set(meshes)];
   }
 
   notifyVisibilityChange(modelObject = null) {
@@ -625,9 +1881,6 @@ export class Viewer {
         if (c.object3d) c.object3d.visible = false;
       });
     }
-    if (this.selectedObjs.some(o => o.uuid === modelObject.uuid)) {
-      this.selectGivenObject(modelObject, true);
-    }
     this.notifyVisibilityChange(modelObject);
   }
 
@@ -635,44 +1888,78 @@ export class Viewer {
     if (!modelObject) return;
     if (this.isolatedObject && this.isolatedObject.uuid !== modelObject.uuid) {
       this.isolatedObject = null;
+      this.isolatedObjects = null;
+    } else if (this.isolatedObjects && !this.isolatedObjects.has(modelObject.uuid)) {
+      this.isolatedObject = null;
+      this.isolatedObjects = null;
     }
     modelObject.ToggleVisibility(true);
     if (modelObject.object3d) modelObject.object3d.visible = true;
     if (modelObject.GetAllChildren) {
       modelObject.GetAllChildren().forEach(c => {
-        if (c.object3d) c.object3d.visible = true;
+        const cVis = c.GetVisibility ? c.GetVisibility() : true;
+        if (c.object3d) c.object3d.visible = cVis;
       });
     }
     this.notifyVisibilityChange(modelObject);
   }
 
   toggleObjectVisibility(modelObject) {
-    if (!modelObject) return;
+    if (!modelObject) return false;
     const current = modelObject.GetVisibility ? modelObject.GetVisibility() : true;
     if (current) {
       this.hideObject(modelObject);
     } else {
       this.showObject(modelObject);
     }
+    return !current;
+  }
+
+  toggleSelectedVisibility() {
+    if (!this.selectedObjs || this.selectedObjs.length === 0) return null;
+    const objs = [...this.selectedObjs];
+    // FreeCAD Std_ToggleVisibility: Inverts visibility for each selected object
+    for (const obj of objs) {
+      this.toggleObjectVisibility(obj);
+    }
+    const anyVisible = objs.some(o => (o.GetVisibility ? o.GetVisibility() : true));
+    return { targetVis: anyVisible, count: objs.length, firstObj: objs[0], objs };
   }
 
   isolateObject(targetModelObject) {
     if (!this.model || !this.model.objects || !targetModelObject) return;
-    this.isolatedObject = targetModelObject;
-    const targetUuid = targetModelObject.uuid;
-
-    // Collect all descendants of target
-    const targetDescendantUuids = new Set(
-      (targetModelObject.GetAllChildren ? targetModelObject.GetAllChildren() : []).map(c => c.uuid)
-    );
-
-    // Collect all ancestors of target (they must stay visible in Three.js hierarchy)
-    const targetAncestorUuids = new Set();
-    let curr = targetModelObject.parent;
-    while (curr) {
-      targetAncestorUuids.add(curr.uuid);
-      curr = curr.parent;
+    if (this.selectedObjs && this.selectedObjs.length > 1 && this.selectedObjs.some(o => o.uuid === targetModelObject.uuid)) {
+      this.isolateObjects(this.selectedObjs);
+      return;
     }
+    this.isolateObjects([targetModelObject]);
+  }
+
+  isolateObjects(targets) {
+    if (!this.model || !this.model.objects || !targets) return;
+    const targetList = (Array.isArray(targets) ? targets : [targets]).filter(Boolean);
+    if (targetList.length === 0) return;
+
+    this.isolatedObject = targetList.length === 1 ? targetList[0] : null;
+
+    const allowedUuids = new Set();
+    const ancestorUuids = new Set();
+
+    for (const target of targetList) {
+      allowedUuids.add(target.uuid);
+      if (target.GetAllChildren) {
+        for (const child of target.GetAllChildren()) {
+          allowedUuids.add(child.uuid);
+        }
+      }
+      let curr = target.parent;
+      while (curr) {
+        ancestorUuids.add(curr.uuid);
+        curr = curr.parent;
+      }
+    }
+
+    this.isolatedObjects = allowedUuids;
 
     for (const obj of this.model.objects) {
       if (!obj.userData) obj.userData = {};
@@ -680,10 +1967,10 @@ export class Viewer {
         obj.userData.preIsolateVisibility = obj.GetVisibility();
       }
 
-      if (obj.uuid === targetUuid || targetDescendantUuids.has(obj.uuid)) {
+      if (allowedUuids.has(obj.uuid)) {
         obj.ToggleVisibility(true);
         if (obj.object3d) obj.object3d.visible = true;
-      } else if (targetAncestorUuids.has(obj.uuid)) {
+      } else if (ancestorUuids.has(obj.uuid)) {
         // Ancestor group/assembly must remain visible in Three.js so the child isn't clipped
         if (obj.object3d) obj.object3d.visible = true;
       } else {
@@ -691,7 +1978,7 @@ export class Viewer {
         if (obj.object3d) obj.object3d.visible = false;
       }
     }
-    this.notifyVisibilityChange(targetModelObject);
+    this.notifyVisibilityChange(targetList[0]);
   }
 
   restoreIsolation() {
@@ -707,6 +1994,7 @@ export class Viewer {
       }
     }
     this.isolatedObject = null;
+    this.isolatedObjects = null;
     this.notifyVisibilityChange(null);
   }
 
@@ -718,6 +2006,7 @@ export class Viewer {
       if (obj.userData) delete obj.userData.preIsolateVisibility;
     }
     this.isolatedObject = null;
+    this.isolatedObjects = null;
     this.notifyVisibilityChange(null);
   }
 
@@ -729,10 +2018,10 @@ export class Viewer {
       if (child.isMesh && child.material) {
         const applyToMat = (mat) => {
           if (!mat) return;
-          if (!mat.userData) mat.userData = {};
           if (mat.userData.origTransparent === undefined) {
             mat.userData.origTransparent = mat.transparent;
             mat.userData.origOpacity = mat.opacity !== undefined ? mat.opacity : 1.0;
+            mat.userData.origDepthWrite = mat.depthWrite !== undefined ? mat.depthWrite : true;
           }
           if (opacity < 0.999) {
             mat.transparent = true;
@@ -741,7 +2030,7 @@ export class Viewer {
           } else {
             mat.transparent = mat.userData.origTransparent || false;
             mat.opacity = mat.userData.origOpacity !== undefined ? mat.userData.origOpacity : 1.0;
-            mat.depthWrite = true;
+            mat.depthWrite = mat.userData.origDepthWrite !== undefined ? mat.userData.origDepthWrite : true;
           }
           mat.needsUpdate = true;
         };
@@ -765,6 +2054,7 @@ export class Viewer {
   fitCameraToObject(modelObject) {
     if (!modelObject || !modelObject.object3d) return;
     fitCameraToSelection(this.camera, this.controls, [modelObject.object3d]);
+    this.flashPivotIndicator(900);
   }
 
   getObjectProperties(modelObject) {
@@ -795,18 +2085,13 @@ export class Viewer {
     });
 
     const fcProperties = [];
-    if (modelObject.properties) {
-      try {
-        if (typeof modelObject.properties.GetProperties === 'function') {
-          const props = modelObject.properties.GetProperties();
-          for (const p of props) {
-            if (p && p.name) {
-              fcProperties.push({ name: p.name, value: String(p.value) });
-            }
+    if (Array.isArray(modelObject.propertyGroups)) {
+      for (const pg of modelObject.propertyGroups) {
+        for (const p of (pg?.properties || [])) {
+          if (p && p.name) {
+            fcProperties.push({ name: p.name, value: String(p.value) });
           }
         }
-      } catch (e) {
-        // ignore
       }
     }
 
@@ -814,7 +2099,7 @@ export class Viewer {
     const colorHex = color ? '#' + color.getHexString() : '#cccccc';
 
     return {
-      name: modelObject.name || 'Pieza CAD',
+      name: modelObject.name || 'CAD Part',
       realName: modelObject.realName || '',
       uuid: modelObject.uuid,
       type: modelObject.GetType ? modelObject.GetType() : (modelObject.type || 'Shape'),
@@ -835,6 +2120,22 @@ export class Viewer {
   }
 
   destroy() {
+    this._isDestroyed = true;
+    if (this._animFrameId !== null) {
+      cancelAnimationFrame(this._animFrameId);
+      this._animFrameId = null;
+    }
+    if (this.importer && this.importer.activeImporter) {
+      try {
+        if (typeof this.importer.activeImporter.ClearContent === 'function') {
+          this.importer.activeImporter.ClearContent();
+        } else if (typeof this.importer.activeImporter.Reset === 'function') {
+          this.importer.activeImporter.Reset();
+        }
+      } catch (_) {}
+    }
+    this.clearSectionCapsAndStencils();
+    this.disposeCustomPlaneHelper();
     if (this.sectionTransformControl) {
       this.sectionTransformControl.detach();
       this.sectionTransformControl.dispose();
@@ -849,6 +2150,83 @@ export class Viewer {
       this.viewport.removeEventListener('pointermove', this.onPointerMoveHandler);
       this.viewport.removeEventListener('pointerup', this.onPointerUpHandler);
       this.viewport.removeEventListener('contextmenu', this.onContextMenuHandler);
+      if (this.onPointerEnterHandler) {
+        this.viewport.removeEventListener('pointerenter', this.onPointerEnterHandler);
+      }
+      if (this.onPointerLeaveHandler) {
+        this.viewport.removeEventListener('pointerleave', this.onPointerLeaveHandler);
+      }
+      if (this.onDblClickHandler) {
+        this.viewport.removeEventListener('dblclick', this.onDblClickHandler);
+      }
+    }
+    if (this.renderer && this.renderer.domElement) {
+      if (this.onPointerDownCaptureHandler) {
+        this.renderer.domElement.removeEventListener('pointerdown', this.onPointerDownCaptureHandler, { capture: true });
+      }
+      if (this.onPointerEnterHandler) {
+        this.renderer.domElement.removeEventListener('pointerenter', this.onPointerEnterHandler);
+      }
+      if (this.onPointerLeaveHandler) {
+        this.renderer.domElement.removeEventListener('pointerleave', this.onPointerLeaveHandler);
+      }
+    }
+    if (this.onKeyDownHandler) {
+      window.removeEventListener('keydown', this.onKeyDownHandler);
+    }
+    if (this.onKeyUpHandler) {
+      window.removeEventListener('keyup', this.onKeyUpHandler);
+    }
+    if (this.onBlurHandler) {
+      window.removeEventListener('blur', this.onBlurHandler);
+    }
+    if (this.onFocusHandler) {
+      window.removeEventListener('focus', this.onFocusHandler);
+    }
+    if (this.onVisibilityChangeHandler && typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.onVisibilityChangeHandler);
+    }
+    if (this.onWindowPointerUpHandler) {
+      window.removeEventListener('pointerup', this.onWindowPointerUpHandler);
+    }
+    if (this.onWindowResizeHandler) {
+      window.removeEventListener('resize', this.onWindowResizeHandler);
+    }
+    if (this._pivotFlashTimer) {
+      clearTimeout(this._pivotFlashTimer);
+      this._pivotFlashTimer = null;
+    }
+    if (this.pivotIndicator) {
+      this.scene.remove(this.pivotIndicator);
+      this.pivotIndicator = null;
+    }
+    if (this._orbitDomCleanup) {
+      try {
+        this._orbitDomCleanup();
+      } catch (_) {}
+      this._orbitDomCleanup = null;
+    }
+    if (this.controls) {
+      try {
+        this.controls.dispose();
+      } catch (_) {}
+      this.controls = null;
+    }
+    if (this.obj) {
+      this.scene.remove(this.obj);
+      this._disposeObject3dResources(this.obj);
+      this.obj = null;
+    }
+    if (this.lineSegments) {
+      this.scene.remove(this.lineSegments);
+      this._disposeObject3dResources(this.lineSegments);
+      this.lineSegments = null;
+    }
+    if (this.renderer) {
+      try {
+        this.renderer.dispose();
+      } catch (_) {}
+      this.renderer = null;
     }
   }
 
@@ -906,6 +2284,9 @@ export class Viewer {
     if (this.measurementTool && typeof this.measurementTool.setDarkTheme === 'function') {
       this.measurementTool.setDarkTheme(isDark);
     }
+    if (this.sectionActive && this.sectionPaletteMode === 'unified') {
+      this.rebuildSectionCaps();
+    }
   }
 
   initSectionAnalysis() {
@@ -918,7 +2299,7 @@ export class Viewer {
     this.sectionShowHatch = true;
     this.sectionHatchStyle = 'diagonal'; // 'diagonal', 'cross', 'solid'
     this.sectionHatchDensity = 1.0;
-    this.sectionPaletteMode = 'pastel'; // 'pastel' (default) or 'vivid'
+    this.sectionPaletteMode = 'unified'; // 'unified' (CAD standard, 60fps), 'pastel' or 'vivid'
     this.sectionPlane = new THREE.Plane(new THREE.Vector3(0, 0, -1), 0);
     this.customPlaneHelper = null;
     this.stencilGroup = null;
@@ -933,6 +2314,9 @@ export class Viewer {
     this._isDraggingSectionPlane = false;
     this._sectionCutEdges = null;
     this._sectionCutCircles = null;
+    this._isSectionClippingApplied = false;
+    this._activeIntersectingKeys = new Set();
+    this._tempBox3 = new THREE.Box3();
   }
 
   initPartIndexMap() {
@@ -963,7 +2347,24 @@ export class Viewer {
         size: { x: 100, y: 100, z: 100 }
       };
     }
-    const box = new THREE.Box3().setFromObject(this.obj);
+    const box = new THREE.Box3();
+    const expandByVisible = (node) => {
+      if (!node || node.visible === false) return;
+      if (node.isMesh && node.geometry) {
+        if (!node.geometry.boundingBox) node.geometry.computeBoundingBox();
+        if (node.geometry.boundingBox) {
+          box.union(node.geometry.boundingBox.clone().applyMatrix4(node.matrixWorld));
+        }
+      }
+      if (node.children) {
+        for (const child of node.children) expandByVisible(child);
+      }
+    };
+    if (this.obj.updateWorldMatrix) this.obj.updateWorldMatrix(true, true);
+    expandByVisible(this.obj);
+    if (box.isEmpty()) {
+      box.setFromObject(this.obj);
+    }
     const size = new THREE.Vector3();
     const center = new THREE.Vector3();
     box.getSize(size);
@@ -977,6 +2378,15 @@ export class Viewer {
   }
 
   getSectionPartColorInfo(partMo, partIndex, targetMesh = null) {
+    if (this.sectionPaletteMode === 'unified') {
+      const isDark = !!this.isDarkTheme;
+      return {
+        bgColor: new THREE.Color(isDark ? 0x242d38 : 0xd8dee9),
+        lineColor: new THREE.Color(isDark ? 0x889bb0 : 0x4c566a),
+        angle: Math.PI / 4
+      };
+    }
+
     const isPastel = (this.sectionPaletteMode !== 'vivid');
     const palettes = isPastel ? SECTION_PALETTES_PASTEL : SECTION_PALETTES_VIVID;
     const palette = palettes[partIndex % palettes.length];
@@ -1042,9 +2452,17 @@ export class Viewer {
   }
 
   clearSectionCapsAndStencils() {
+    this._activeIntersectingKeys = new Set();
+
     if (this.stencilGroup) {
       this.scene.remove(this.stencilGroup);
       this.stencilGroup = null;
+    }
+    if (this._stencilMaterials) {
+      for (const mat of this._stencilMaterials) {
+        mat.dispose();
+      }
+      this._stencilMaterials = null;
     }
 
     if (this.capGroup) {
@@ -1068,18 +2486,12 @@ export class Viewer {
     }
   }
 
-  clearStencilMeshes() {
-    this.clearSectionCapsAndStencils();
-  }
+  getIntersectingMeshUuids() {
+    if (!this.obj || !this.sectionPlane) return new Set();
+    const intersecting = new Set();
+    if (!this._tempBox3) this._tempBox3 = new THREE.Box3();
+    const plane = this.sectionPlane;
 
-  buildSectionCapsAndStencils() {
-    this.clearSectionCapsAndStencils();
-    if (!this.obj || !this.sectionActive) return;
-
-    this.obj.updateMatrixWorld(true);
-
-    // Group ONLY currently visible meshes by their part (modelObject or mesh uuid)
-    const partMap = new Map();
     this.obj.traverse((child) => {
       if (
         child instanceof THREE.Mesh &&
@@ -1088,6 +2500,64 @@ export class Viewer {
         !child.userData.isCapMesh
       ) {
         if (this.isMeshVisibleInView(child)) {
+          if (!child.geometry) return;
+          if (!child.geometry.boundingBox) child.geometry.computeBoundingBox();
+          if (child.geometry.boundingBox) {
+            this._tempBox3.copy(child.geometry.boundingBox).applyMatrix4(child.matrixWorld);
+            if (plane.intersectsBox(this._tempBox3)) {
+              intersecting.add(child.uuid);
+            }
+          }
+        }
+      }
+    });
+    return intersecting;
+  }
+
+  areSetsEqual(a, b) {
+    if (!a || !b) return false;
+    if (a.size !== b.size) return false;
+    for (const val of a) {
+      if (!b.has(val)) return false;
+    }
+    return true;
+  }
+
+  buildSectionCapsAndStencils() {
+    this.clearSectionCapsAndStencils();
+    if (!this.obj || !this.sectionActive || !this.sectionPlane) return;
+
+    this.obj.updateMatrixWorld(true);
+
+    const isUnified = (this.sectionPaletteMode === 'unified');
+    if (!this._tempBox3) this._tempBox3 = new THREE.Box3();
+    const tempBox = this._tempBox3;
+    const plane = this.sectionPlane;
+
+    // Group ONLY currently visible meshes that INTERSECT the cutting plane
+    const partMap = new Map();
+    const intersectingMeshUuids = new Set();
+
+    this.obj.traverse((child) => {
+      if (
+        child instanceof THREE.Mesh &&
+        !child.userData.isStencilMesh &&
+        !child.userData.isHelperMesh &&
+        !child.userData.isCapMesh
+      ) {
+        if (this.isMeshVisibleInView(child)) {
+          if (!child.geometry) return;
+          if (!child.geometry.boundingBox) child.geometry.computeBoundingBox();
+          if (child.geometry.boundingBox) {
+            tempBox.copy(child.geometry.boundingBox).applyMatrix4(child.matrixWorld);
+            // Spatial culling: skip any mesh whose world bounding box does not intersect the plane
+            if (!plane.intersectsBox(tempBox)) {
+              return;
+            }
+          }
+
+          intersectingMeshUuids.add(child.uuid);
+
           const mo = this.findModelObjectForThreeObject(child);
           const key = mo ? mo.uuid : child.uuid;
           if (!partMap.has(key)) {
@@ -1098,14 +2568,16 @@ export class Viewer {
       }
     });
 
+    this._activeIntersectingKeys = intersectingMeshUuids;
+
     if (partMap.size === 0) return;
 
     const bounds = this.getModelBounds();
     const maxDim = Math.max(bounds.size.x, bounds.size.y, bounds.size.z) * 3 || 300;
 
     const baseSpacing = Math.max(3.0, Math.min(25.0, maxDim / 25.0));
-    const uSpacing = Math.max(1.0, baseSpacing * (Number(this.sectionHatchDensity) || 1.0));
-    const uLineWidth = Math.max(0.35, Math.min(1.6, uSpacing * 0.08));
+    const uSpacing = Math.max(0.2, baseSpacing * (Number(this.sectionHatchDensity) || 1.0));
+    const uLineWidth = Math.max(0.08, Math.min(1.6, uSpacing * 0.08));
 
     let styleFloat = 0.0;
     if (this.sectionHatchStyle === 'cross') styleFloat = 1.0;
@@ -1143,37 +2615,17 @@ export class Viewer {
     stencilFrontMat.stencilZFail = THREE.DecrementWrapStencilOp;
     stencilFrontMat.stencilZPass = THREE.DecrementWrapStencilOp;
 
+    baseMat.dispose();
+    this._stencilMaterials = [stencilBackMat, stencilFrontMat];
+
     if (!this._partIndexMap || this._partIndexMap.size === 0) {
       this.initPartIndexMap();
     }
 
-    for (const [key, partData] of partMap.entries()) {
-      const { modelObject, meshes } = partData;
-      const stableIndex = this._partIndexMap.has(key) ? this._partIndexMap.get(key) : 0;
-      const colorInfo = this.getSectionPartColorInfo(modelObject, stableIndex, meshes[0]);
-
-      const stencilRenderOrder = 10 + stableIndex * 2;
-      const capRenderOrder = 11 + stableIndex * 2;
-
-      for (const mesh of meshes) {
-        const mBack = new THREE.Mesh(mesh.geometry, stencilBackMat);
-        mBack.matrix.copy(mesh.matrixWorld);
-        mBack.matrixAutoUpdate = false;
-        mBack.frustumCulled = false;
-        mBack.renderOrder = stencilRenderOrder;
-        mBack.userData.isStencilMesh = true;
-        this.stencilGroup.add(mBack);
-
-        const mFront = new THREE.Mesh(mesh.geometry, stencilFrontMat);
-        mFront.matrix.copy(mesh.matrixWorld);
-        mFront.matrixAutoUpdate = false;
-        mFront.frustumCulled = false;
-        mFront.renderOrder = stencilRenderOrder;
-        mFront.userData.isStencilMesh = true;
-        this.stencilGroup.add(mFront);
-      }
-
-      const capMat = new THREE.ShaderMaterial({
+    let unifiedCapMat = null;
+    if (isUnified) {
+      const colorInfo = this.getSectionPartColorInfo(null, 0, null);
+      unifiedCapMat = new THREE.ShaderMaterial({
         vertexShader: HATCH_VERTEX_SHADER,
         fragmentShader: HATCH_FRAGMENT_SHADER,
         extensions: {
@@ -1197,11 +2649,78 @@ export class Viewer {
         depthWrite: true,
         depthTest: true,
         polygonOffset: true,
-        polygonOffsetFactor: -0.5,
-        polygonOffsetUnits: -0.5
+        polygonOffsetFactor: -1.5,
+        polygonOffsetUnits: -3.0
       });
+      this.sectionCapMaterials.push(unifiedCapMat);
+    }
 
-      this.sectionCapMaterials.push(capMat);
+    // Per-part stencil isolation: Each intersecting part gets its dedicated stencil pass
+    // and cap quad, followed by renderer.clearStencil(). This prevents any non-manifold
+    // boundary edges in outer parts (e.g. tanks or shells) from leaking into inner parts (e.g. stator rings).
+    let activePartIdx = 0;
+    for (const [key, partData] of partMap.entries()) {
+      const { modelObject, meshes } = partData;
+      const stencilRenderOrder = 10 + activePartIdx * 2;
+      const capRenderOrder = 11 + activePartIdx * 2;
+
+      for (const mesh of meshes) {
+        const mBack = new THREE.Mesh(mesh.geometry, stencilBackMat);
+        mBack.matrix.copy(mesh.matrixWorld);
+        mBack.matrixWorld.copy(mesh.matrixWorld);
+        mBack.matrixAutoUpdate = false;
+        mBack.matrixWorldNeedsUpdate = false;
+        mBack.frustumCulled = false;
+        mBack.renderOrder = stencilRenderOrder;
+        mBack.userData.isStencilMesh = true;
+        this.stencilGroup.add(mBack);
+
+        const mFront = new THREE.Mesh(mesh.geometry, stencilFrontMat);
+        mFront.matrix.copy(mesh.matrixWorld);
+        mFront.matrixWorld.copy(mesh.matrixWorld);
+        mFront.matrixAutoUpdate = false;
+        mFront.matrixWorldNeedsUpdate = false;
+        mFront.frustumCulled = false;
+        mFront.renderOrder = stencilRenderOrder;
+        mFront.userData.isStencilMesh = true;
+        this.stencilGroup.add(mFront);
+      }
+
+      let capMat;
+      if (isUnified) {
+        capMat = unifiedCapMat;
+      } else {
+        const stableIndex = this._partIndexMap.has(key) ? this._partIndexMap.get(key) : activePartIdx;
+        const colorInfo = this.getSectionPartColorInfo(modelObject, stableIndex, meshes[0]);
+        capMat = new THREE.ShaderMaterial({
+          vertexShader: HATCH_VERTEX_SHADER,
+          fragmentShader: HATCH_FRAGMENT_SHADER,
+          extensions: {
+            derivatives: true
+          },
+          uniforms: {
+            uBgColor: { value: colorInfo.bgColor },
+            uLineColor: { value: colorInfo.lineColor },
+            uAngle: { value: colorInfo.angle },
+            uSpacing: { value: uSpacing },
+            uLineWidth: { value: uLineWidth },
+            uStyle: { value: styleFloat }
+          },
+          side: THREE.DoubleSide,
+          stencilWrite: true,
+          stencilRef: 0,
+          stencilFunc: THREE.NotEqualStencilFunc,
+          stencilFail: THREE.ReplaceStencilOp,
+          stencilZFail: THREE.ReplaceStencilOp,
+          stencilZPass: THREE.ReplaceStencilOp,
+          depthWrite: true,
+          depthTest: true,
+          polygonOffset: true,
+          polygonOffsetFactor: -1.5,
+          polygonOffsetUnits: -3.0
+        });
+        this.sectionCapMaterials.push(capMat);
+      }
 
       const capMesh = new THREE.Mesh(this.sharedCapGeometry, capMat);
       capMesh.renderOrder = capRenderOrder;
@@ -1214,6 +2733,7 @@ export class Viewer {
       };
 
       this.capGroup.add(capMesh);
+      activePartIdx++;
     }
 
     this.scene.add(this.stencilGroup);
@@ -1236,8 +2756,8 @@ export class Viewer {
   updateSectionHatchUniforms(maxDim) {
     if (!this.sectionCapMaterials || this.sectionCapMaterials.length === 0) return;
     const baseSpacing = Math.max(3.0, Math.min(25.0, (maxDim || 300) / 25.0));
-    const uSpacing = Math.max(1.0, baseSpacing * (Number(this.sectionHatchDensity) || 1.0));
-    const uLineWidth = Math.max(0.35, Math.min(1.6, uSpacing * 0.08));
+    const uSpacing = Math.max(0.2, baseSpacing * (Number(this.sectionHatchDensity) || 1.0));
+    const uLineWidth = Math.max(0.08, Math.min(1.6, uSpacing * 0.08));
 
     let styleFloat = 0.0;
     if (this.sectionHatchStyle === 'cross') styleFloat = 1.0;
@@ -1252,30 +2772,37 @@ export class Viewer {
     }
   }
 
-  updateCapMeshTransform() {
-    if (!this.capGroup || !this.sectionPlane) return;
+  _alignGroupToSectionPlane(group) {
+    if (!group || !this.sectionPlane) return;
     const bounds = this.getModelBounds();
     if (this.sectionAxis === 'x') {
-      this.capGroup.position.set(this.sectionOffset, bounds.center.y, bounds.center.z);
+      group.position.set(this.sectionOffset, bounds.center.y, bounds.center.z);
     } else if (this.sectionAxis === 'y') {
-      this.capGroup.position.set(bounds.center.x, this.sectionOffset, bounds.center.z);
+      group.position.set(bounds.center.x, this.sectionOffset, bounds.center.z);
     } else {
-      this.capGroup.position.set(bounds.center.x, bounds.center.y, this.sectionOffset);
+      group.position.set(bounds.center.x, bounds.center.y, this.sectionOffset);
     }
-    const target = this.capGroup.position.clone().sub(this.sectionPlane.normal);
-    if (Math.abs(this.sectionPlane.normal.y) > 0.9) {
-      this.capGroup.up.set(0, 0, 1);
-    } else {
-      this.capGroup.up.set(0, 1, 0);
-    }
-    this.capGroup.lookAt(target);
+    const target = group.position.clone().sub(this.sectionPlane.normal);
+    group.up.set(0, Math.abs(this.sectionPlane.normal.y) > 0.9 ? 0 : 1, Math.abs(this.sectionPlane.normal.y) > 0.9 ? 1 : 0);
+    group.lookAt(target);
+  }
+
+  updateCapMeshTransform() {
+    this._alignGroupToSectionPlane(this.capGroup);
+  }
+
+  disposeCustomPlaneHelper() {
+    if (!this.customPlaneHelper) return;
+    this.scene.remove(this.customPlaneHelper);
+    this.customPlaneHelper.traverse(node => {
+      if (node.geometry) node.geometry.dispose();
+      if (node.material) node.material.dispose();
+    });
+    this.customPlaneHelper = null;
   }
 
   buildCustomPlaneHelper(maxDim) {
-    if (this.customPlaneHelper) {
-      this.scene.remove(this.customPlaneHelper);
-      this.customPlaneHelper = null;
-    }
+    this.disposeCustomPlaneHelper();
 
     const group = new THREE.Group();
     group.name = 'customSectionPlaneHelper';
@@ -1329,22 +2856,7 @@ export class Viewer {
   }
 
   updateCustomPlaneHelperTransform() {
-    if (!this.customPlaneHelper || !this.sectionPlane) return;
-    const bounds = this.getModelBounds();
-    if (this.sectionAxis === 'x') {
-      this.customPlaneHelper.position.set(this.sectionOffset, bounds.center.y, bounds.center.z);
-    } else if (this.sectionAxis === 'y') {
-      this.customPlaneHelper.position.set(bounds.center.x, this.sectionOffset, bounds.center.z);
-    } else {
-      this.customPlaneHelper.position.set(bounds.center.x, bounds.center.y, this.sectionOffset);
-    }
-    const target = this.customPlaneHelper.position.clone().sub(this.sectionPlane.normal);
-    if (Math.abs(this.sectionPlane.normal.y) > 0.9) {
-      this.customPlaneHelper.up.set(0, 0, 1);
-    } else {
-      this.customPlaneHelper.up.set(0, 1, 0);
-    }
-    this.customPlaneHelper.lookAt(target);
+    this._alignGroupToSectionPlane(this.customPlaneHelper);
   }
 
   customizeSectionGizmoToUnidirectional() {
@@ -1355,10 +2867,14 @@ export class Viewer {
     const pickerTranslate = (g.picker && g.picker.translate) || (this.sectionTransformControl.picker && this.sectionTransformControl.picker.translate);
     const helperTranslate = (g.helper && g.helper.translate) || (this.sectionTransformControl.helper && this.sectionTransformControl.helper.translate);
 
-    // 1. Remove opposing/negative arrow cones (TransformControls creates bidirectional cones by default)
+    // 1. Remove opposing/negative arrow cones and multi-axis plane handles
     if (gizmoTranslate && gizmoTranslate.children) {
       const toRemove = [];
       for (const ch of gizmoTranslate.children) {
+        if (ch.name === 'XYZ' || ch.name === 'XY' || ch.name === 'YZ' || ch.name === 'XZ' || ch.name === 'E') {
+          toRemove.push(ch);
+          continue;
+        }
         if (ch.geometry) {
           ch.geometry.computeBoundingBox();
           const bb = ch.geometry.boundingBox;
@@ -1378,10 +2894,14 @@ export class Viewer {
       }
     }
 
-    // 2. Remove negative pickers so the hidden side is not hovered or grabbed accidentally
+    // 2. Remove negative and multi-axis pickers so only the single axial cone is grabbable
     if (pickerTranslate && pickerTranslate.children) {
       const toRemovePicker = [];
       for (const ch of pickerTranslate.children) {
+        if (ch.name === 'XYZ' || ch.name === 'XY' || ch.name === 'YZ' || ch.name === 'XZ' || ch.name === 'E') {
+          toRemovePicker.push(ch);
+          continue;
+        }
         if (ch.geometry) {
           ch.geometry.computeBoundingBox();
           const bb = ch.geometry.boundingBox;
@@ -1431,10 +2951,24 @@ export class Viewer {
       this._isDraggingSectionPlane = !!event.value;
       if (this.controls) {
         this.controls.enabled = !event.value;
+        if (!event.value) {
+          if (this.controls.state !== undefined) this.controls.state = -1;
+          if (this.controls._state !== undefined) this.controls._state = 0;
+        }
       }
       if (!event.value) {
+        this.buildSectionCapsAndStencils();
+        this.updateCapMeshTransform();
         setTimeout(() => {
           this._isDraggingSectionPlane = false;
+          if (this.controls) {
+            this.controls.enabled = true;
+            if (this.controls.state !== undefined) this.controls.state = -1;
+            if (this.controls._state !== undefined) this.controls._state = 0;
+          }
+          if (this.sectionTransformControl && this.sectionActive && this.sectionShowGizmo) {
+            this.sectionTransformControl.enabled = true;
+          }
         }, 80);
       }
     });
@@ -1477,7 +3011,12 @@ export class Viewer {
       this._sectionCutEdges = null;
       this._sectionCutCircles = null;
 
-      this.updateCapMeshTransform();
+      const newIntersecting = this.getIntersectingMeshUuids();
+      if (!this.areSetsEqual(newIntersecting, this._activeIntersectingKeys)) {
+        this.buildSectionCapsAndStencils();
+      } else {
+        this.updateCapMeshTransform();
+      }
       this.updateCustomPlaneHelperTransform();
 
       if (this.measurementTool && typeof this.measurementTool.updateSectionClipping === 'function') {
@@ -1601,31 +3140,43 @@ export class Viewer {
       // Local clipping on model meshes: renderer.clippingPlanes stays empty to prevent helper flickering!
       this.renderer.clippingPlanes = [];
 
-      if (this.obj) {
-        this.obj.traverse((child) => {
-          if (
-            child instanceof THREE.Mesh &&
-            !child.userData.isStencilMesh &&
-            !child.userData.isHelperMesh &&
-            !child.userData.isCapMesh
-          ) {
-            child.material.clippingPlanes = [ this.sectionPlane ];
-            child.material.side = THREE.DoubleSide;
-            child.material.clipShadows = true;
-            child.renderOrder = 3;
-            child.material.needsUpdate = true;
-          }
-        });
-      }
+      const isActivating = !this._isSectionClippingApplied;
+      if (isActivating) {
+        if (this.obj) {
+          this.obj.traverse((child) => {
+            if (
+              child instanceof THREE.Mesh &&
+              !child.userData.isStencilMesh &&
+              !child.userData.isHelperMesh &&
+              !child.userData.isCapMesh
+            ) {
+              const applyClip = (mat) => {
+                if (!mat) return;
+                mat.clippingPlanes = [ this.sectionPlane ];
+                mat.side = THREE.DoubleSide;
+                mat.clipShadows = true;
+                mat.needsUpdate = true;
+              };
+              if (Array.isArray(child.material)) {
+                child.material.forEach(applyClip);
+              } else if (child.material) {
+                applyClip(child.material);
+              }
+              child.renderOrder = 3;
+            }
+          });
+        }
 
-      if (this.lineSegments) {
-        this.lineSegments.traverse((child) => {
-          if (child instanceof THREE.LineSegments && child.material) {
-            child.material.clippingPlanes = [ this.sectionPlane ];
-            child.renderOrder = 4;
-            child.material.needsUpdate = true;
-          }
-        });
+        if (this.lineSegments) {
+          this.lineSegments.traverse((child) => {
+            if (child instanceof THREE.LineSegments && child.material) {
+              child.material.clippingPlanes = [ this.sectionPlane ];
+              child.renderOrder = 4;
+              child.material.needsUpdate = true;
+            }
+          });
+        }
+        this._isSectionClippingApplied = true;
       }
 
       const bounds = this.getModelBounds();
@@ -1634,8 +3185,13 @@ export class Viewer {
       // 1. Stencils and Caps
       if (!this.capGroup || !this.stencilGroup || rebuildCaps) {
         this.buildSectionCapsAndStencils();
-      } else if (hatchChanged) {
-        this.updateSectionHatchUniforms(maxDim);
+      } else {
+        const newIntersecting = this.getIntersectingMeshUuids();
+        if (!this.areSetsEqual(newIntersecting, this._activeIntersectingKeys)) {
+          this.buildSectionCapsAndStencils();
+        } else if (hatchChanged) {
+          this.updateSectionHatchUniforms(maxDim);
+        }
       }
       this.updateCapMeshTransform();
 
@@ -1672,37 +3228,44 @@ export class Viewer {
       // Deactivate section analysis
       this.renderer.clippingPlanes = [];
 
-      if (this.obj) {
-        this.obj.traverse((child) => {
-          if (
-            child instanceof THREE.Mesh &&
-            !child.userData.isStencilMesh &&
-            !child.userData.isHelperMesh &&
-            !child.userData.isCapMesh
-          ) {
-            child.material.clippingPlanes = [];
-            child.renderOrder = 0;
-            child.material.needsUpdate = true;
-          }
-        });
-      }
+      if (this._isSectionClippingApplied) {
+        if (this.obj) {
+          this.obj.traverse((child) => {
+            if (
+              child instanceof THREE.Mesh &&
+              !child.userData.isStencilMesh &&
+              !child.userData.isHelperMesh &&
+              !child.userData.isCapMesh
+            ) {
+              const clearClip = (mat) => {
+                if (!mat) return;
+                mat.clippingPlanes = [];
+                mat.needsUpdate = true;
+              };
+              if (Array.isArray(child.material)) {
+                child.material.forEach(clearClip);
+              } else if (child.material) {
+                clearClip(child.material);
+              }
+              child.renderOrder = 0;
+            }
+          });
+        }
 
-      if (this.lineSegments) {
-        this.lineSegments.traverse((child) => {
-          if (child instanceof THREE.LineSegments && child.material) {
-            child.material.clippingPlanes = [];
-            child.renderOrder = 0;
-            child.material.needsUpdate = true;
-          }
-        });
+        if (this.lineSegments) {
+          this.lineSegments.traverse((child) => {
+            if (child instanceof THREE.LineSegments && child.material) {
+              child.material.clippingPlanes = [];
+              child.renderOrder = 0;
+              child.material.needsUpdate = true;
+            }
+          });
+        }
+        this._isSectionClippingApplied = false;
       }
 
       this.clearSectionCapsAndStencils();
-
-      if (this.customPlaneHelper) {
-        this.scene.remove(this.customPlaneHelper);
-        this.customPlaneHelper = null;
-      }
+      this.disposeCustomPlaneHelper();
 
       if (this.sectionTransformControl) {
         this.updateSectionGizmoTransform();
@@ -1721,7 +3284,7 @@ export class Viewer {
   }
 
   /**
-   * Calculates and returns all 3D cut perimeter edges (aristas de corte/sección)
+   * Calculates and returns all 3D cut perimeter edges (section cut edges)
    * produced dynamically where the cutting plane intersects the visible 3D meshes.
    * Results are cached until the section plane offset, axis, or inversion changes.
    */
@@ -1757,6 +3320,7 @@ export class Viewer {
     const keyOf = (p) => `${Math.round(p.x * factor)}_${Math.round(p.y * factor)}_${Math.round(p.z * factor)}`;
 
     const allCutEdges = [];
+    const allCutCircles = [];
 
     for (let m = 0; m < visibleMeshes.length; m++) {
       const mesh = visibleMeshes[m];
@@ -1965,7 +3529,7 @@ export class Viewer {
         const pts2D = pathPts.map(pt => ({ u: pt.dot(U), v: pt.dot(V) }));
         const fit = fitCircle2D(pts2D);
 
-        if (fit && fit.r >= 0.1 && fit.relError <= 0.04) {
+        if (fit && fit.r >= 0.1 && fit.relError <= 0.035 && fit.maxResidual <= Math.max(0.35, fit.r * 0.02)) {
           const polarAngles = pts2D.map(pt => Math.atan2(pt.v - fit.vc, pt.u - fit.uc)).sort((a, b) => a - b);
           let maxGap = 0;
           for (let i = 0; i < polarAngles.length; i++) {
@@ -1977,16 +3541,16 @@ export class Viewer {
           const maxGapDeg = maxGap * (180 / Math.PI);
 
           let isValidCircle = false;
-          if (isClosed && maxGapDeg <= 55.0) {
+          if (isClosed && maxGapDeg <= 50.0 && fit.relError <= 0.025) {
             isValidCircle = true;
-          } else if (!isClosed) {
+          } else if (!isClosed && fit.relError <= 0.015 && fit.maxResidual <= Math.max(0.15, fit.r * 0.01)) {
             let maxInnerGap = 0;
             for (let i = 0; i < polarAngles.length - 1; i++) {
               const g = polarAngles[i + 1] - polarAngles[i];
               if (g > maxInnerGap) maxInnerGap = g;
             }
             const totalSpanDeg = (polarAngles[polarAngles.length - 1] - polarAngles[0]) * (180 / Math.PI);
-            if (maxInnerGap * (180 / Math.PI) <= 45.0 && totalSpanDeg >= 45.0) {
+            if (maxInnerGap * (180 / Math.PI) <= 30.0 && totalSpanDeg >= 90.0) {
               isValidCircle = true;
             }
           }
@@ -2002,7 +3566,7 @@ export class Viewer {
               type: 'circle',
               isCutCircle: true,
               isHole: false,
-              label: isClosed ? 'Círculo de Sección (Corte)' : 'Arco de Sección (Corte)',
+              label: isClosed ? 'Section Cut Circle' : 'Section Cut Arc',
               mesh: mesh,
               radius: fit.r,
               diameter: fit.r * 2,
@@ -2112,6 +3676,261 @@ export class Viewer {
     }
 
     return { edges: resultEdges, circles: resultCircles };
+  }
+
+  /**
+   * Hot-swap geometry on a ModelObject3D (and any instanced App::Link sharing its original BufferGeometry)
+   * with a higher-precision HD mesh without reloading the scene or losing camera/selection/clipping state.
+   */
+  _hotSwapModelObjectGeometries(matchNames, hdPrimitives, hdSource = 'server') {
+    if (!this.model || !hdPrimitives || hdPrimitives.length === 0) return 0;
+    const nameSet = new Set(matchNames.filter(Boolean));
+    const allObjs = this.model.GetObjects ? this.model.GetObjects() : [];
+
+    // 1. Find directly matched objects & record their original BufferGeometry UUIDs
+    const matchedObjs = new Set();
+    const sharedGeomUuids = new Set();
+    for (const obj of allObjs) {
+      const rn = obj.GetRealName ? obj.GetRealName() : (obj.realName || '');
+      const nm = obj.GetName ? obj.GetName() : (obj.name || '');
+      if (nameSet.has(rn) || nameSet.has(nm)) {
+        matchedObjs.add(obj);
+        for (const m of (obj.GetMeshes ? obj.GetMeshes() : (obj.meshes || []))) {
+          if (m && m.geometry && m.geometry.uuid) {
+            sharedGeomUuids.add(m.geometry.uuid);
+          }
+        }
+      }
+    }
+
+    // 2. Also include any instanced App::Link objects sharing the exact same original geometry
+    if (sharedGeomUuids.size > 0) {
+      for (const obj of allObjs) {
+        if (matchedObjs.has(obj)) continue;
+        const meshes = obj.GetMeshes ? obj.GetMeshes() : (obj.meshes || []);
+        if (meshes.some(m => m && m.geometry && sharedGeomUuids.has(m.geometry.uuid))) {
+          matchedObjs.add(obj);
+        }
+      }
+    }
+
+    let upgradedCount = 0;
+    for (const obj of matchedObjs) {
+      const wrapper = obj.GetObject3d ? obj.GetObject3d() : obj.object3d;
+      const existingMeshes = obj.GetMeshes ? obj.GetMeshes() : (obj.meshes || []);
+      if (!wrapper || existingMeshes.length === 0) continue;
+
+      if (hdPrimitives.length === 1 && existingMeshes.length === 1) {
+        existingMeshes[0].geometry = hdPrimitives[0].geometry;
+      } else {
+        // Multi-primitive (e.g. per-face colored part): preserve clipping planes, opacity, and selection state
+        const templateMat = Array.isArray(existingMeshes[0].material)
+          ? existingMeshes[0].material[0]
+          : existingMeshes[0].material;
+        const activeClips = templateMat && templateMat.clippingPlanes ? templateMat.clippingPlanes : null;
+        const currentOpacity = obj.opacityLevel !== undefined ? obj.opacityLevel : 1.0;
+
+        for (const oldMesh of existingMeshes) {
+          if (oldMesh.parent) oldMesh.parent.remove(oldMesh);
+        }
+        obj.meshes = [];
+
+        for (const prim of hdPrimitives) {
+          let mat;
+          if (prim.color) {
+            const tr = prim.transparency || 0;
+            const effOpacity = currentOpacity < 0.995 ? currentOpacity : (1.0 - tr);
+            const isTrans = effOpacity < 0.995;
+            mat = new THREE.MeshPhongMaterial({
+              color: prim.color.clone(),
+              transparent: isTrans,
+              opacity: Math.max(0.05, effOpacity),
+              side: isTrans ? THREE.DoubleSide : THREE.FrontSide,
+            });
+          } else if (templateMat) {
+            mat = templateMat.clone();
+          } else {
+            mat = new THREE.MeshPhongMaterial({ color: obj.GetColor ? obj.GetColor() : new THREE.Color(OBJ_COLOR) });
+          }
+          if (activeClips) {
+            mat.clippingPlanes = activeClips;
+            mat.clipShadows = true;
+          }
+          const newMesh = new THREE.Mesh(prim.geometry, mat);
+          newMesh.name = obj.name || 'HD_Part';
+          wrapper.add(newMesh);
+          obj.AddMesh(newMesh);
+        }
+      }
+
+      obj.isHdRefined = true;
+      obj.hdSource = hdSource;
+      upgradedCount++;
+    }
+
+    if (upgradedCount > 0) {
+      if (this.sectionActive) {
+        this.clearSectionCapsAndStencils();
+        this.setSectionAnalysis({});
+      }
+      if (this.notifyVisibilityChange) {
+        this.notifyVisibilityChange(null);
+      }
+    }
+    return upgradedCount;
+  }
+
+  /**
+   * Fetch and hot-swap an on-demand or cached HD part mini-GLB from server.
+   */
+  async applyHdPartFromGlbUrl(glbUrl, requestedRealName = '', hdSource = 'server') {
+    if (!glbUrl || !this.model) return 0;
+    const resp = await fetch(glbUrl);
+    if (!resp.ok) {
+      throw new Error(`Failed to fetch HD GLB: HTTP ${resp.status}`);
+    }
+    const buffer = await resp.arrayBuffer();
+    const loader = new GLTFLoader();
+    const gltf = await new Promise((resolve, reject) => {
+      loader.parse(buffer, '', resolve, reject);
+    });
+    if (!gltf || !gltf.scene) return 0;
+
+    let totalUpgraded = 0;
+    for (const rootNode of (gltf.scene.children || [])) {
+      const extras = rootNode.userData || {};
+      const matchNames = [];
+      if (extras.realName) matchNames.push(extras.realName);
+      if (Array.isArray(extras.aliases)) matchNames.push(...extras.aliases);
+      if (requestedRealName && (gltf.scene.children.length === 1 || matchNames.length === 0)) {
+        matchNames.push(requestedRealName);
+      }
+
+      const hdPrimitives = [];
+      const collect = (node) => {
+        if (node.isMesh && node.geometry) {
+          const creasedGeom = computeCreasedNormals(node.geometry, 35);
+          const srcMat = Array.isArray(node.material) ? node.material[0] : node.material;
+          hdPrimitives.push({
+            geometry: creasedGeom,
+            color: srcMat && srcMat.color ? srcMat.color.clone() : null,
+            transparency: srcMat && typeof srcMat.opacity === 'number' && srcMat.opacity < 0.995 ? (1.0 - srcMat.opacity) : 0,
+          });
+        }
+        for (const ch of (node.children || [])) {
+          collect(ch);
+        }
+      };
+      collect(rootNode);
+
+      if (hdPrimitives.length > 0) {
+        totalUpgraded += this._hotSwapModelObjectGeometries(matchNames, hdPrimitives, hdSource);
+      }
+    }
+    return totalUpgraded;
+  }
+
+  /**
+   * Local browser WASM HD fallback: when the server worker is busy/saturated, tessellate
+   * ONLY the requested single part's .brp locally in a dedicated Web Worker at HD precision.
+   */
+  async applyHdPartFromBrepBuffer(brepArrayBuffer, resolvedTargetName, requestedRealName = '') {
+    if (!brepArrayBuffer || !this.model) return 0;
+    const brepBytes = new Uint8Array(brepArrayBuffer);
+
+    const occtResult = await new Promise((resolve, reject) => {
+      const worker = new Worker('/occt-import-js/dist/occt-import-js-worker.js');
+      const timer = setTimeout(() => {
+        try { worker.terminate(); } catch (_) {}
+        reject(new Error('Local WASM HD refinement timed out'));
+      }, 45000);
+
+      worker.onmessage = (ev) => {
+        clearTimeout(timer);
+        try { worker.terminate(); } catch (_) {}
+        const { result, error } = ev.data || {};
+        if (error) reject(new Error(error));
+        else resolve(result);
+      };
+      worker.onerror = (err) => {
+        clearTimeout(timer);
+        try { worker.terminate(); } catch (_) {}
+        reject(new Error(err?.message || 'WASM worker crashed'));
+      };
+
+      worker.postMessage(
+        {
+          format: 'brep',
+          brepData: brepBytes,
+          params: {
+            linearUnit: 'millimeter',
+            linearDeflectionType: 'absolute_value',
+            linearDeflection: 0.03,
+            angularDeflection: 0.06,
+          },
+          skipCull: true,
+        },
+        [brepBytes.buffer]
+      );
+    });
+
+    if (!occtResult || !Array.isArray(occtResult.meshes) || occtResult.meshes.length === 0) {
+      throw new Error('WASM produced no geometry for part');
+    }
+
+    // Raw .brp has the base shape's Placement baked in, whereas our GLB node wrapper ALSO holds
+    // that Placement; invert baseObj's local matrix so the HD geometry sits in exact local frame.
+    const allObjs = this.model.GetObjects ? this.model.GetObjects() : [];
+    const baseObj = allObjs.find(o => {
+      const rn = o.GetRealName ? o.GetRealName() : (o.realName || '');
+      return rn === resolvedTargetName;
+    });
+    let invLocalMat = null;
+    if (baseObj && baseObj.GetObject3d && baseObj.GetObject3d()) {
+      const w = baseObj.GetObject3d();
+      w.updateMatrix();
+      const det = w.matrix.determinant();
+      if (Math.abs(det) > 1e-9) {
+        const isIdentity = w.position.lengthSq() < 1e-10
+          && Math.abs(w.quaternion.w - 1) < 1e-7
+          && Math.abs(w.scale.x - 1) < 1e-7
+          && Math.abs(w.scale.y - 1) < 1e-7
+          && Math.abs(w.scale.z - 1) < 1e-7;
+        if (!isIdentity) {
+          invLocalMat = w.matrix.clone().invert();
+        }
+      }
+    }
+
+    const hdPrimitives = [];
+    for (const rm of occtResult.meshes) {
+      if (!rm?.attributes?.position || !rm?.index) continue;
+      let pos = rm.attributes.position.array;
+      let idx = rm.index.array;
+      let norm = rm.attributes.normal ? rm.attributes.normal.array : null;
+      if (!(pos instanceof Float32Array)) pos = Float32Array.from(pos);
+      if (!(idx instanceof Uint32Array)) idx = Uint32Array.from(idx);
+      if (norm && !(norm instanceof Float32Array)) norm = Float32Array.from(norm);
+
+      const geom = new THREE.BufferGeometry();
+      geom.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+      geom.setIndex(new THREE.BufferAttribute(idx, 1));
+      let finalGeom = geom;
+      if (norm) {
+        geom.setAttribute('normal', new THREE.Float32BufferAttribute(norm, 3));
+      } else {
+        finalGeom = computeCreasedNormals(geom, 35);
+      }
+      if (invLocalMat) {
+        finalGeom.applyMatrix4(invLocalMat);
+      }
+      finalGeom.computeBoundingBox();
+      finalGeom.computeBoundingSphere();
+      hdPrimitives.push({ geometry: finalGeom, color: null, transparency: 0 });
+    }
+
+    const matchNames = [resolvedTargetName, requestedRealName].filter(Boolean);
+    return this._hotSwapModelObjectGeometries(matchNames, hdPrimitives, 'local-wasm');
   }
 }
 

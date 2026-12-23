@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2024 Ondsel <development@ondsel.com>
+// SPDX-FileCopyrightText: 2026 Amritpal Singh <amrit3701@gmail.com>
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
@@ -38,7 +39,8 @@ import {
   canUserAccessModelGetMethod,
   userBelongingModels,
   canUserAccessModelPatchMethod,
-  generateStlDownloadLink
+  generateStlDownloadLink,
+  workerSourceFileName,
 } from './helpers.js';
 import {
   ProtectionTypeMap,
@@ -239,41 +241,12 @@ const startObjGeneration = async (context) => {
     throw new BadRequest('Not able to find filename')
   }
 
-  // When input file is STEP, then don't need runner, viewer can render STEP file directly.
-  if (fileName.toUpperCase().split('.').pop() === 'STP' || fileName.toUpperCase().split('.').pop() === 'STEP') {
-    const uploadService = context.app.service('upload');
-    const generatedFileForViewer = `${modelId.toString()}_generated.STEP`;
-    const isExists = await uploadService.checkFileExists(
-      context.app.get('awsClientModelBucket'),
-      generatedFileForViewer
-    )
-    if (!isExists) {
-      await uploadService.copy(fileName, generatedFileForViewer);
-    }
-    context.data.generatedFileExtensionForViewer = 'STEP';
-    context.data.shouldStartObjGeneration = false;
-    context.data.isObjGenerationInProgress = false;
-    context.data.isObjGenerated = true;
-    context.data.latestLogErrorIdForObjGenerationCommand = null;
-    if (context.result) {
-      // Update status in DB too, when shouldStartObjGeneration is true in POST endpoint
-      await context.service.patch(
-        context.result._id.toString(),
-        _.pick(
-          context.data,
-          [
-            'generatedFileExtensionForViewer',
-            'shouldStartObjGeneration',
-            'isObjGenerationInProgress',
-            'isObjGenerated',
-            'latestLogErrorIdForObjGenerationCommand',
-          ]
-        )
-      );
-    }
-    return context
+  if (fileName.toUpperCase().endsWith('.KICAD_PCB') && !context.app.get('kicadEnabled')) {
+    throw new BadRequest('KiCad support is disabled on this site', { type: 'KicadDisabled' });
   }
 
+  // STEP/STP, FCStd, and KiCad files are pre-tessellated by FC-Worker into a fast-loading .GLB
+  // (with automatic fallback to .STEP/.FCSTD inside FC-Worker if GLB generation fails).
   axios({
     method: 'post',
     url: context.app.get('fcWorkerUrl'),
@@ -314,6 +287,8 @@ const startExport = async (context) => {
     attributes = result.attributes;
   }
 
+  const sourceFileName = workerSourceFileName(context.id || context.result._id, fileName || data.uniqueFileName);
+
   let command;
   if (data.shouldStartFCStdExport) {
     command = 'EXPORT_FCSTD';
@@ -341,15 +316,16 @@ const startExport = async (context) => {
     },
     data : {
       id: context.id || context.result._id.toString(),
-      fileName: fileName || data.uniqueFileName,
+      fileName: sourceFileName,
       command: command,
       accessToken: params.authentication?.accessToken || params.accessToken,
       attributes: data.attributes || attributes,
       isSharedModel: context.params.query.isSharedModel,
       sharedModelId: params.sharedModelId || null,
+      selectedObjects: data.selectedObjects || [],
     }
   });
-  context.data = _.omit(data, ['shouldStartFCStdExport', 'shouldStartSTEPExport', 'shouldStartSTLExport', 'shouldStartOBJExport']);
+  context.data = _.omit(data, ['shouldStartFCStdExport', 'shouldStartSTEPExport', 'shouldStartSTLExport', 'shouldStartOBJExport', 'selectedObjects']);
   return context;
 }
 

@@ -7,8 +7,8 @@ import * as THREE from 'three';
 export const COLOR_ITEM1 = 0x00b4d8; // Technical CAD Cyan (crisp, pleasant, non-glare)
 export const COLOR_ITEM2 = 0xf59e0b; // Precision Amber
 export const COLOR_ACCENT = 0xeab308; // Technical Gold
-export const COLOR_DIMENSION_LIGHT = 0x111827; // Deep dark charcoal / black for light theme cotas
-export const COLOR_DIMENSION_DARK = 0xffffff;  // Crisp pure white for dark theme cotas
+export const COLOR_DIMENSION_LIGHT = 0x111827; // Deep dark charcoal / black for light theme dimensions
+export const COLOR_DIMENSION_DARK = 0xffffff;  // Crisp pure white for dark theme dimensions
 
 /**
  * Distance from point P to line segment A -> B.
@@ -112,7 +112,7 @@ export function getMeshTopology(mesh) {
     }
   }
 
-  // Precompute crease / feature edge graph (for instant circular rim & arista tracing)
+  // Precompute crease / feature edge graph (for instant circular rim & edge tracing)
   const creaseAdjacency = new Map();
   const creaseEdgeSet = new Set();
 
@@ -124,7 +124,7 @@ export function getMeshTopology(mesh) {
       const n1 = triangles[tris[0]].normal;
       const n2 = triangles[tris[1]].normal;
       if (n1.dot(n2) < 0.985) {
-        isCrease = true; // Sharp crease edge (e.g. hole rim, arista or cylinder shoulder)
+        isCrease = true; // Sharp crease edge (e.g. hole rim, edge or cylinder shoulder)
       }
     }
 
@@ -138,12 +138,39 @@ export function getMeshTopology(mesh) {
     }
   }
 
+  // Precompute which triangles belong to multi-triangle flat planar faces (size > 2)
+  const planarTrianglesSet = new Set();
+  const visitedPlanar = new Set();
+  for (let i = 0; i < triCount; i++) {
+    if (visitedPlanar.has(i)) continue;
+    const comp = [i];
+    const q = [i];
+    visitedPlanar.add(i);
+    const n0 = triangles[i].normal;
+    while (q.length > 0) {
+      const cur = q.shift();
+      for (const ek of triangles[cur].edges) {
+        for (const ni of (edgeToTriangles.get(ek) || [])) {
+          if (!visitedPlanar.has(ni) && triangles[ni].normal.dot(n0) > 0.9998) {
+            visitedPlanar.add(ni);
+            comp.push(ni);
+            q.push(ni);
+          }
+        }
+      }
+    }
+    if (comp.length > 2) {
+      for (const idx of comp) planarTrianglesSet.add(idx);
+    }
+  }
+
   const topology = {
     triangles,
     edgeToTriangles,
     vKeyToPos,
     creaseAdjacency,
     creaseEdgeSet,
+    planarTrianglesSet,
     pos,
     quant,
     maxDim
@@ -358,6 +385,64 @@ export function isEdgeVisibleUnderPlane(edgeData, plane) {
 export function isCylinderVisibleUnderPlane(cylData, plane) {
   if (!cylData || !plane) return true;
   if (cylData.isCutCircle) return true;
+
+  // 1. Analytical test:
+  // The signed distance of any point on the cylinder (radius R, axis a, centers C_bottom/C_top)
+  // to plane (n, d) is at most:
+  // dist_max = max(plane.distanceToPoint(C_bottom), plane.distanceToPoint(C_top)) + R * ||n x a||
+  const R = cylData.radius || 0;
+  const axis = cylData.axis;
+  const c1 = cylData.topCenter || cylData.rimCenter || cylData.center;
+  const c2 = cylData.bottomCenter || cylData.otherRimCenter || cylData.center || c1;
+
+  if (c1 && axis && R > 0) {
+    const dotAxis = Math.min(1.0, Math.max(-1.0, plane.normal.dot(axis)));
+    const sinAngle = Math.sqrt(Math.max(0, 1.0 - dotAxis * dotAxis));
+    const radialSpan = R * sinAngle;
+
+    const d1 = plane.distanceToPoint(c1);
+    const d2 = c2 ? plane.distanceToPoint(c2) : d1;
+    const maxAxisDist = Math.max(d1, d2);
+    const maxCylinderDist = maxAxisDist + radialSpan;
+
+    // If even the furthest point on the cylinder is behind the plane,
+    // the cylinder is 100% cut away and completely invisible.
+    if (maxCylinderDist < -0.005) {
+      return false;
+    }
+  }
+
+  // 2. Mesh vertices test:
+  // If the cylinder has associated mesh triangles, check if at least one vertex is visible.
+  if (cylData.mesh && cylData.mesh.geometry && cylData.triangleIndicesSet && cylData.triangleIndicesSet.size > 0) {
+    const pos = cylData.mesh.geometry.attributes.position;
+    const idxAttr = cylData.mesh.geometry.index;
+    const matrixWorld = cylData.mesh.matrixWorld;
+    if (pos) {
+      const tempV = new THREE.Vector3();
+      let hasVisibleVert = false;
+      const triIndices = Array.from(cylData.triangleIndicesSet);
+      const step = Math.max(1, Math.floor(triIndices.length / 80));
+      for (let i = 0; i < triIndices.length; i += step) {
+        const triIdx = triIndices[i];
+        for (let k = 0; k < 3; k++) {
+          const ptr = triIdx * 3 + k;
+          const vertIdx = idxAttr ? idxAttr.getX(ptr) : ptr;
+          if (vertIdx < pos.count) {
+            tempV.fromBufferAttribute(pos, vertIdx).applyMatrix4(matrixWorld);
+            if (plane.distanceToPoint(tempV) >= -0.005) {
+              hasVisibleVert = true;
+              break;
+            }
+          }
+        }
+        if (hasVisibleVert) break;
+      }
+      return hasVisibleVert;
+    }
+  }
+
+  // Fallback: test available reference points
   const pts = [
     cylData.topCenter,
     cylData.bottomCenter,
@@ -368,12 +453,6 @@ export function isCylinderVisibleUnderPlane(cylData, plane) {
   ].filter(Boolean);
   for (let i = 0; i < pts.length; i++) {
     if (plane.distanceToPoint(pts[i]) >= -0.005) return true;
-  }
-  // Check if section plane intersects the axis between bottom and top
-  if (cylData.bottomCenter && cylData.topCenter && cylData.axis) {
-    const d1 = plane.distanceToPoint(cylData.bottomCenter);
-    const d2 = plane.distanceToPoint(cylData.topCenter);
-    if ((d1 >= -0.005 && d2 < -0.005) || (d1 < -0.005 && d2 >= -0.005)) return true;
   }
   return false;
 }
@@ -386,36 +465,80 @@ export function findVisibleCylinderAnchor(cylData, plane) {
   const defaultPt = cylData.topCenter || cylData.rimCenter || cylData.center || cylData.hitPoint;
   if (!plane) return defaultPt;
 
-  // 1. If default point is visible, use it
+  // If the cylinder is completely cut away by the section plane, there is no visible anchor
+  if (!isCylinderVisibleUnderPlane(cylData, plane)) {
+    return null;
+  }
+
+  // 1. If default point (topCenter/rimCenter) is visible, use it
   if (defaultPt && plane.distanceToPoint(defaultPt) >= -0.005) {
     return defaultPt;
   }
 
-  // 2. If cylinder axis intersects section plane between bottom and top:
+  // 2. If bottomCenter is visible, use it
+  if (cylData.bottomCenter && plane.distanceToPoint(cylData.bottomCenter) >= -0.005) {
+    return cylData.bottomCenter;
+  }
+
+  // 3. If plane cuts transversely (perpendicular to axis), check cut center Pcut on axis
   if (cylData.axis && (cylData.topCenter || cylData.center)) {
-    const P0 = cylData.center || cylData.topCenter;
     const denom = plane.normal.dot(cylData.axis);
-    if (Math.abs(denom) > 1e-4) {
+    if (Math.abs(denom) >= 0.98) {
+      const P0 = cylData.center || cylData.topCenter;
       const t = -(plane.normal.dot(P0) + plane.constant) / denom;
       const Pcut = P0.clone().addScaledVector(cylData.axis, t);
       const maxSpan = (cylData.depth > 0.05 ? cylData.depth * 0.6 : cylData.radius * 2);
-      if (Pcut.distanceTo(P0) <= maxSpan * 1.5) {
+      if (Pcut.distanceTo(P0) <= maxSpan * 1.5 && plane.distanceToPoint(Pcut) >= -0.005) {
         return Pcut;
       }
     }
   }
 
-  // 3. If bottomCenter is visible, use it
-  if (cylData.bottomCenter && plane.distanceToPoint(cylData.bottomCenter) >= -0.005) {
-    return cylData.bottomCenter;
+  // 4. If cylinder axis passes through visible half-space, find point on axis closest to hitPoint
+  if (cylData.axis && (cylData.center || cylData.topCenter) && cylData.hitPoint) {
+    const P0 = cylData.center || cylData.topCenter;
+    const projAxis = P0.clone().addScaledVector(cylData.axis, cylData.hitPoint.clone().sub(P0).dot(cylData.axis));
+    if (plane.distanceToPoint(projAxis) >= -0.005) {
+      return projAxis;
+    }
   }
 
-  // 4. Fallback to hitPoint if visible
+  // 5. Fallback to hitPoint if visible (e.g. for badge leader line when axis itself is clipped)
   if (cylData.hitPoint && plane.distanceToPoint(cylData.hitPoint) >= -0.005) {
     return cylData.hitPoint;
   }
 
-  return defaultPt;
+  // 6. If cylinder has visible mesh triangles, anchor to the most visible vertex
+  if (cylData.mesh && cylData.mesh.geometry && cylData.triangleIndicesSet && cylData.triangleIndicesSet.size > 0) {
+    const pos = cylData.mesh.geometry.attributes.position;
+    const idxAttr = cylData.mesh.geometry.index;
+    const matrixWorld = cylData.mesh.matrixWorld;
+    if (pos) {
+      const tempV = new THREE.Vector3();
+      const triIndices = Array.from(cylData.triangleIndicesSet);
+      const step = Math.max(1, Math.floor(triIndices.length / 80));
+      let bestPt = null;
+      let maxDist = -Infinity;
+      for (let i = 0; i < triIndices.length; i += step) {
+        const triIdx = triIndices[i];
+        for (let k = 0; k < 3; k++) {
+          const ptr = triIdx * 3 + k;
+          const vertIdx = idxAttr ? idxAttr.getX(ptr) : ptr;
+          if (vertIdx < pos.count) {
+            tempV.fromBufferAttribute(pos, vertIdx).applyMatrix4(matrixWorld);
+            const d = plane.distanceToPoint(tempV);
+            if (d >= -0.005 && d > maxDist) {
+              maxDist = d;
+              bestPt = tempV.clone();
+            }
+          }
+        }
+      }
+      if (bestPt) return bestPt;
+    }
+  }
+
+  return null;
 }
 
 /**
@@ -461,11 +584,14 @@ export function fitCircle2D(points) {
   const uc = meanU + xc;
   const vc = meanV + yc;
 
-  // Compute standard deviation of residuals
+  // Compute standard deviation of residuals and maximum residual
   let sumResSq = 0;
+  let maxResidual = 0;
   for (let i = 0; i < n; i++) {
     const d = Math.hypot(points[i].u - uc, points[i].v - vc);
-    sumResSq += (d - r) * (d - r);
+    const diff = Math.abs(d - r);
+    if (diff > maxResidual) maxResidual = diff;
+    sumResSq += diff * diff;
   }
   const sigma = Math.sqrt(sumResSq / n);
 
@@ -474,6 +600,7 @@ export function fitCircle2D(points) {
     vc,
     r,
     sigma,
+    maxResidual,
     relError: sigma / r
   };
 }
@@ -603,14 +730,15 @@ export function getAdaptiveRingHalfWidth(radius, isHover = false) {
  * Creates a smooth 3D ribbon ring (annular band) along a circle with adaptive physical width.
  * Clean, discrete circular rims that never vanish into coplanar surfaces.
  */
-export function createThickRingMesh(centerPt, U, V, radius, halfWidth = null, colorHex = 0x00b4d8, isHover = false, renderOrder = 3018, depthTest = true) {
+export function createThickRingMesh(centerPt, U, V, radius, halfWidth = null, colorHex = 0x00b4d8, isHover = false, renderOrder = 3018, depthTest = true, startAngle = 0, endAngle = Math.PI * 2) {
   if (halfWidth === null || halfWidth === undefined) {
     halfWidth = getAdaptiveRingHalfWidth(radius, isHover);
   }
   // Ensure ring never covers more than 25% of radius (prevents inner hole collapse)
   halfWidth = Math.min(halfWidth, radius * 0.25);
 
-  const segments = 64;
+  const angleSpan = endAngle - startAngle;
+  const segments = Math.max(16, Math.round(64 * (Math.abs(angleSpan) / (Math.PI * 2))));
   const positions = new Float32Array((segments + 1) * 2 * 3);
   const indices = [];
 
@@ -618,19 +746,21 @@ export function createThickRingMesh(centerPt, U, V, radius, halfWidth = null, co
   const rOuter = radius + halfWidth;
 
   let vOffset = 0;
+  const pIn = new THREE.Vector3();
+  const pOut = new THREE.Vector3();
   for (let i = 0; i <= segments; i++) {
-    const theta = (i / segments) * Math.PI * 2;
+    const theta = startAngle + (i / segments) * angleSpan;
     const cos = Math.cos(theta);
     const sin = Math.sin(theta);
 
-    const pIn = centerPt.clone()
+    pIn.copy(centerPt)
       .addScaledVector(U, rInner * cos)
       .addScaledVector(V, rInner * sin);
     positions[vOffset++] = pIn.x;
     positions[vOffset++] = pIn.y;
     positions[vOffset++] = pIn.z;
 
-    const pOut = centerPt.clone()
+    pOut.copy(centerPt)
       .addScaledVector(U, rOuter * cos)
       .addScaledVector(V, rOuter * sin);
     positions[vOffset++] = pOut.x;
@@ -664,6 +794,120 @@ export function createThickRingMesh(centerPt, U, V, radius, halfWidth = null, co
   const mesh = new THREE.Mesh(geom, mat);
   mesh.renderOrder = renderOrder;
   return mesh;
+}
+
+/**
+ * Computes principal 3D planar dimensions of a face (span and minimum span).
+ * Used for dynamic proportional scaling of boundary tubes, normal arrows, and click pins.
+ */
+export function getFaceDimensions(faceData) {
+  if (!faceData) return { span: 10.0, minSpan: 10.0 };
+  let faceBox = null;
+  if (faceData.faceGeometry) {
+    if (!faceData.faceGeometry.boundingBox) {
+      faceData.faceGeometry.computeBoundingBox();
+    }
+    faceBox = faceData.faceGeometry.boundingBox;
+  }
+
+  if ((!faceBox || faceBox.isEmpty()) && faceData.boundarySegments && faceData.boundarySegments.length > 0) {
+    faceBox = new THREE.Box3();
+    for (let i = 0; i < faceData.boundarySegments.length; i++) {
+      faceBox.expandByPoint(faceData.boundarySegments[i]);
+    }
+  }
+
+  if ((!faceBox || faceBox.isEmpty()) && faceData.samplePoints && faceData.samplePoints.length > 0) {
+    faceBox = new THREE.Box3();
+    for (let i = 0; i < faceData.samplePoints.length; i++) {
+      faceBox.expandByPoint(faceData.samplePoints[i]);
+    }
+  }
+
+  if (faceBox && !faceBox.isEmpty()) {
+    const size = faceBox.getSize(new THREE.Vector3());
+    const dims = [size.x, size.y, size.z].sort((a, b) => b - a);
+    const dMax = dims[0];
+    const dMid = dims[1];
+    const span = Math.max(0.1, dMax);
+    const minSpan = Math.max(0.1, dMid > 0.005 ? dMid : dMax);
+    return { span, minSpan };
+  }
+
+  return { span: 10.0, minSpan: 10.0 };
+}
+
+/**
+ * Creates an adaptive normal vector arrow group indicating face or plane orientation.
+ * Contains a canonical unit arrow (shaft + cone head) oriented along normal,
+ * which adapts to camera zoom (screen pixels) and is strictly capped by face dimensions.
+ */
+export function createAdaptiveArrowGroup(point, normal, colorHex, faceSpan, faceMinSpan, depthTest = true, renderOrder = 3017) {
+  const group = new THREE.Group();
+  group.name = 'adaptiveNormalArrow';
+  group.position.copy(point);
+
+  // Align group along normal: local +Y points in direction of normal
+  const up = new THREE.Vector3(0, 1, 0);
+  const n = (normal && normal.isVector3) ? normal.clone().normalize() : up.clone();
+  const quat = new THREE.Quaternion();
+  if (n.y < -0.9999) {
+    quat.setFromAxisAngle(new THREE.Vector3(1, 0, 0), Math.PI);
+  } else if (n.y > 0.9999) {
+    quat.identity();
+  } else {
+    quat.setFromUnitVectors(up, n);
+  }
+  group.quaternion.copy(quat);
+
+  const baseTotalLen = 10.0;
+  const baseConeLen = 2.8;
+  const baseShaftLen = baseTotalLen - baseConeLen; // 7.2
+  const baseShaftR = 0.35;
+  const baseConeR = 0.95;
+
+  // 1. Shaft cylinder
+  const shaftGeom = new THREE.CylinderGeometry(baseShaftR, baseShaftR, baseShaftLen, 12, 1);
+  const shaftMat = new THREE.MeshBasicMaterial({
+    color: colorHex,
+    depthTest: depthTest,
+    depthWrite: false,
+    polygonOffset: true,
+    polygonOffsetFactor: -5,
+    polygonOffsetUnits: -5
+  });
+  const shaftMesh = new THREE.Mesh(shaftGeom, shaftMat);
+  shaftMesh.position.set(0, baseShaftLen * 0.5, 0);
+  shaftMesh.renderOrder = renderOrder;
+  group.add(shaftMesh);
+
+  // 2. Cone head
+  const coneGeom = new THREE.ConeGeometry(baseConeR, baseConeLen, 16);
+  const coneMat = new THREE.MeshBasicMaterial({
+    color: colorHex,
+    depthTest: depthTest,
+    depthWrite: false,
+    polygonOffset: true,
+    polygonOffsetFactor: -5,
+    polygonOffsetUnits: -5
+  });
+  const coneMesh = new THREE.Mesh(coneGeom, coneMat);
+  coneMesh.position.set(0, baseShaftLen + baseConeLen * 0.5, 0);
+  coneMesh.renderOrder = renderOrder;
+  group.add(coneMesh);
+
+  group.userData.adaptive = {
+    type: 'arrow',
+    worldPoint: point.clone(),
+    featureLength: Math.min(faceMinSpan, faceSpan),
+    targetPixels: 34.0, // 34 pixels target on screen
+    maxRatio: 0.65,     // At most 65% of face dimension (never overwhelms face)
+    minWorld: 0.06,     // Minimum world length
+    maxWorld: 14.0,     // Maximum world length
+    baseLength: baseTotalLen
+  };
+
+  return group;
 }
 
 /**
@@ -774,7 +1018,7 @@ export function detectCADVertex(mesh, seedTriangleIndex, hitPoint, snapDist = 15
   // 1. If topology is available, check candidate vertices of the seed triangle and its 1-ring neighbors
   if (topology && topology.triangles && topology.triangles[seedTriangleIndex]) {
     const tri = topology.triangles[seedTriangleIndex];
-    const candVerts = new Set([tri.a, tri.b, tri.c]);
+    const candVerts = new Set(tri.vKeys);
 
     // Include 1-ring neighbor triangles to catch corners when clicking slightly off the corner triangle
     if (topology.edgeToTriangles) {
@@ -782,10 +1026,10 @@ export function detectCADVertex(mesh, seedTriangleIndex, hitPoint, snapDist = 15
         const nbrs = topology.edgeToTriangles.get(ek);
         if (nbrs) {
           for (const ni of nbrs) {
-            if (topology.triangles[ni]) {
-              candVerts.add(topology.triangles[ni].a);
-              candVerts.add(topology.triangles[ni].b);
-              candVerts.add(topology.triangles[ni].c);
+            if (topology.triangles[ni] && topology.triangles[ni].vKeys) {
+              for (const vk of topology.triangles[ni].vKeys) {
+                candVerts.add(vk);
+              }
             }
           }
         }
@@ -841,7 +1085,7 @@ export function detectCADVertex(mesh, seedTriangleIndex, hitPoint, snapDist = 15
 }
 
 /**
- * Detects whether the clicked/hovered mesh triangle or point is adjacent to a straight CAD edge (arista recta),
+ * Detects whether the clicked/hovered mesh triangle or point is adjacent to a straight CAD edge,
  * tracing collinear connected crease edges and extracting exact start point, end point, length, and direction.
  */
 export function detectCADStraightEdge(mesh, seedTriangleIndex, hitPoint, cameraRayDirection = null, snapDist = 20.0) {
@@ -966,67 +1210,42 @@ export function detectCADStraightEdge(mesh, seedTriangleIndex, hitPoint, cameraR
   const edgeKeys = [bestEk];
   const visitedVertices = new Set([startKa, startKb]);
 
-  // Walk forward from startKb
-  let curKey = startKb;
-  let prevKey = startKa;
-  while (true) {
-    const nbrs = creaseAdjacency.get(curKey) || [];
-    let nextKey = null;
-    let nextEdgeKey = null;
-    let bestDot = 0.998; // ~3.6° collinear tolerance
-
-    for (const item of nbrs) {
-      if (item.nbrKey === prevKey || visitedVertices.has(item.nbrKey)) continue;
-      const pNext = vKeyToPos.get(item.nbrKey);
-      if (!pNext) continue;
+  const walkCollinear = (initialCur, initialPrev, sign) => {
+    let curKey = initialCur;
+    let prevKey = initialPrev;
+    const stepDir = new THREE.Vector3();
+    while (true) {
+      const nbrs = creaseAdjacency.get(curKey) || [];
+      let nextKey = null;
+      let nextEdgeKey = null;
+      let bestDot = 0.998; // ~3.6° collinear tolerance
       const pCur = vKeyToPos.get(curKey);
-      const stepDir = new THREE.Vector3().subVectors(pNext, pCur).normalize();
-      const dot = dirLocal.dot(stepDir);
-      if (dot > bestDot) {
-        bestDot = dot;
-        nextKey = item.nbrKey;
-        nextEdgeKey = item.edgeKey;
+
+      for (const item of nbrs) {
+        if (item.nbrKey === prevKey || visitedVertices.has(item.nbrKey)) continue;
+        const pNext = vKeyToPos.get(item.nbrKey);
+        if (!pNext || !pCur) continue;
+        stepDir.subVectors(pNext, pCur).multiplyScalar(sign).normalize();
+        const dot = dirLocal.dot(stepDir);
+        if (dot > bestDot) {
+          bestDot = dot;
+          nextKey = item.nbrKey;
+          nextEdgeKey = item.edgeKey;
+        }
       }
+
+      if (!nextKey) break;
+      visitedVertices.add(nextKey);
+      if (sign > 0) edgeKeys.push(nextEdgeKey);
+      else edgeKeys.unshift(nextEdgeKey);
+      prevKey = curKey;
+      curKey = nextKey;
     }
+    return curKey;
+  };
 
-    if (!nextKey) break;
-    visitedVertices.add(nextKey);
-    edgeKeys.push(nextEdgeKey);
-    prevKey = curKey;
-    curKey = nextKey;
-  }
-  const endVertexKey = curKey;
-
-  // Walk backward from startKa
-  curKey = startKa;
-  prevKey = startKb;
-  while (true) {
-    const nbrs = creaseAdjacency.get(curKey) || [];
-    let nextKey = null;
-    let nextEdgeKey = null;
-    let bestDot = 0.998;
-
-    for (const item of nbrs) {
-      if (item.nbrKey === prevKey || visitedVertices.has(item.nbrKey)) continue;
-      const pNext = vKeyToPos.get(item.nbrKey);
-      if (!pNext) continue;
-      const pCur = vKeyToPos.get(curKey);
-      const stepDir = new THREE.Vector3().subVectors(pCur, pNext).normalize();
-      const dot = dirLocal.dot(stepDir);
-      if (dot > bestDot) {
-        bestDot = dot;
-        nextKey = item.nbrKey;
-        nextEdgeKey = item.edgeKey;
-      }
-    }
-
-    if (!nextKey) break;
-    visitedVertices.add(nextKey);
-    edgeKeys.unshift(nextEdgeKey);
-    prevKey = curKey;
-    curKey = nextKey;
-  }
-  const startVertexKey = curKey;
+  const endVertexKey = walkCollinear(startKb, startKa, 1);
+  const startVertexKey = walkCollinear(startKa, startKb, -1);
 
   // 7. Check if this edge is an arc of a curved cylinder rim (reject if curved)
   if (edgeKeys.length === 1) {
@@ -1080,48 +1299,60 @@ export function detectCADCylinderOrCircle(mesh, seedTriangleIndex, hitPoint, cam
   const topology = getMeshTopology(mesh);
   if (!topology) return null;
 
-  const { triangles, edgeToTriangles, vKeyToPos, creaseAdjacency, creaseEdgeSet, pos } = topology;
+  const { triangles, edgeToTriangles, vKeyToPos, creaseAdjacency, creaseEdgeSet, planarTrianglesSet, pos } = topology;
   if (seedTriangleIndex < 0 || seedTriangleIndex >= triangles.length) return null;
+
+  // STRICT PLANAR EXCLUSION:
+  // If the clicked seed triangle belongs to a multi-triangle flat planar face,
+  // it is definitively a planar surface (face/shoulder/cap), NOT a cylinder wall!
+  // In CAD, clicking a planar face must select the planar face (extractCADPlanarFace),
+  // NEVER hijack it into an adjacent cylinder.
+  if (planarTrianglesSet && planarTrianglesSet.has(seedTriangleIndex)) {
+    return null;
+  }
 
   const seedTri = triangles[seedTriangleIndex];
   const normalMatrix = new THREE.Matrix3().getNormalMatrix(mesh.matrixWorld);
+  const tempV = new THREE.Vector3();
 
-  // 1. PRIMARY: Check if hit triangle touches a circular crease / arista (e.g. hole rim or cylinder shoulder)
+  // Helper: check if a crease edge is the intersection between two multi-triangle planar faces.
+  // In 3D geometry, the intersection of two planar faces is ALWAYS a straight line, NEVER a circle!
+  const isPlanarIntersectionEdge = (ek) => {
+    if (!planarTrianglesSet) return false;
+    const tris = edgeToTriangles.get(ek);
+    if (!tris || tris.length !== 2) return false;
+    return planarTrianglesSet.has(tris[0]) && planarTrianglesSet.has(tris[1]);
+  };
+
+  // 1. PRIMARY: Check candidate crease edges (hole rims, cylinder shoulders, circular arcs)
   const candidateCreaseEdges = [];
   const addedCandidateEdges = new Set();
   const addCandidate = (ek) => {
     if (creaseEdgeSet && creaseEdgeSet.has(ek) && !addedCandidateEdges.has(ek)) {
-      addedCandidateEdges.add(ek);
-      candidateCreaseEdges.push(ek);
+      if (!isPlanarIntersectionEdge(ek)) {
+        addedCandidateEdges.add(ek);
+        candidateCreaseEdges.push(ek);
+      }
     }
   };
 
-  for (const ek of seedTri.edges) {
-    addCandidate(ek);
-  }
-
-  // Also check 1-ring neighbor edges if seedTri is adjacent to a crease rim
-  if (candidateCreaseEdges.length === 0 && creaseEdgeSet) {
+  for (const ek of seedTri.edges) addCandidate(ek);
+  if (candidateCreaseEdges.length === 0) {
     for (const ek of seedTri.edges) {
-      const nbrs = edgeToTriangles.get(ek) || [];
-      for (const ni of nbrs) {
+      for (const ni of (edgeToTriangles.get(ek) || [])) {
         if (ni === seedTriangleIndex) continue;
-        for (const ek2 of triangles[ni].edges) {
-          addCandidate(ek2);
-        }
+        for (const ek2 of triangles[ni].edges) addCandidate(ek2);
       }
     }
   }
 
-  // Sort candidate edges by proximity to hitPoint so the arista closest to the cursor is evaluated first
-  if (candidateCreaseEdges.length > 1) {
+  // Sort candidates by proximity to hitPoint
+  if (candidateCreaseEdges.length > 1 && hitPoint) {
     candidateCreaseEdges.sort((ekA, ekB) => {
       const [a1, a2] = ekA.split('#');
       const [b1, b2] = ekB.split('#');
-      const posA1 = vKeyToPos.get(a1);
-      const posA2 = vKeyToPos.get(a2);
-      const posB1 = vKeyToPos.get(b1);
-      const posB2 = vKeyToPos.get(b2);
+      const posA1 = vKeyToPos.get(a1), posA2 = vKeyToPos.get(a2);
+      const posB1 = vKeyToPos.get(b1), posB2 = vKeyToPos.get(b2);
       if (!posA1 || !posA2 || !posB1 || !posB2) return 0;
       const midA = new THREE.Vector3().addVectors(posA1, posA2).multiplyScalar(0.5).applyMatrix4(mesh.matrixWorld);
       const midB = new THREE.Vector3().addVectors(posB1, posB2).multiplyScalar(0.5).applyMatrix4(mesh.matrixWorld);
@@ -1129,97 +1360,137 @@ export function detectCADCylinderOrCircle(mesh, seedTriangleIndex, hitPoint, cam
     });
   }
 
+  const analyzeCircleArc2D = (pts, circleFit) => {
+    const quant2D = Math.max(1e-4, circleFit.r * 1e-3);
+    const unique2DMap = new Map();
+    for (const pt of pts) {
+      const k = `${Math.round(pt.u / quant2D)}_${Math.round(pt.v / quant2D)}`;
+      if (!unique2DMap.has(k)) unique2DMap.set(k, { u: pt.u, v: pt.v });
+    }
+    const uniqueCrossPts = Array.from(unique2DMap.values());
+    if (uniqueCrossPts.length < 4) return null;
+
+    const polarAngles = uniqueCrossPts.map(p => Math.atan2(p.v - circleFit.vc, p.u - circleFit.uc)).sort((a, b) => a - b);
+    const mAngles = polarAngles.length;
+    const gaps = [];
+    for (let i = 0; i < mAngles - 1; i++) {
+      gaps.push({ gap: polarAngles[i + 1] - polarAngles[i], index: i });
+    }
+    gaps.push({ gap: polarAngles[0] + 2 * Math.PI - polarAngles[mAngles - 1], index: mAngles - 1 });
+    gaps.sort((a, b) => b.gap - a.gap);
+
+    const largestGapDeg = gaps[0].gap * (180 / Math.PI);
+    const maxOtherGapDeg = (gaps.length > 1 ? gaps[1].gap : 0) * (180 / Math.PI);
+
+    let arcSpanDeg = 360.0;
+    let isArc = false;
+    let startAngle = 0;
+    let endAngle = Math.PI * 2;
+
+    if (largestGapDeg > 52.0) {
+      isArc = true;
+      arcSpanDeg = 360.0 - largestGapDeg;
+      if (arcSpanDeg < 25.0 || maxOtherGapDeg > 45.0) return null;
+      const k = gaps[0].index;
+      startAngle = polarAngles[(k + 1) % mAngles];
+      endAngle = polarAngles[k];
+      if (endAngle < startAngle) endAngle += 2 * Math.PI;
+    }
+    return { isArc, arcSpanDeg, startAngle, endAngle };
+  };
+
   for (const startEk of candidateCreaseEdges) {
     const [startKa, startKb] = startEk.split('#');
     const chain = [startKa, startKb];
     const visited = new Set([startKa, startKb]);
     let isClosed = false;
 
-    // Walk forward from startKb
-    let cur = startKb;
-    let prev = startKa;
+    const isChainCircular = (keyList) => {
+      if (keyList.length < 4) return true;
+      const pts = keyList.map(k => vKeyToPos.get(k));
+      let sx = 0, sy = 0, sz = 0;
+      pts.forEach(p => { sx += p.x; sy += p.y; sz += p.z; });
+      const m = new THREE.Vector3(sx / pts.length, sy / pts.length, sz / pts.length);
+      let n = new THREE.Vector3();
+      for (let i = 0; i < pts.length; i++) {
+        n.add(new THREE.Vector3().crossVectors(pts[i].clone().sub(m), pts[(i + 1) % pts.length].clone().sub(m)));
+      }
+      if (n.lengthSq() < 1e-8) return false;
+      n.normalize();
+      const { U, V } = getOrthonormalBasis(n);
+      const fit = fitCircle2D(pts.map(p => ({ u: p.clone().sub(m).dot(U), v: p.clone().sub(m).dot(V) })));
+      return fit && fit.r > 0.5 && fit.relError <= 0.035 && fit.maxResidual <= Math.max(0.4, fit.r * 0.02);
+    };
+
+    // Walk forward
+    let cur = startKb, prev = startKa;
     while (true) {
       const nbrs = creaseAdjacency.get(cur) || [];
       let next = null;
-
       if (nbrs.length === 1) {
-        if (nbrs[0].nbrKey !== prev && !visited.has(nbrs[0].nbrKey)) {
+        if (nbrs[0].nbrKey !== prev && !visited.has(nbrs[0].nbrKey) && !isPlanarIntersectionEdge(nbrs[0].edgeKey)) {
           next = nbrs[0].nbrKey;
         }
       } else {
-        // At junctions, prioritize the neighbor continuing the smooth tangent direction
         let bestScore = -Infinity;
-        const pCur = vKeyToPos.get(cur);
-        const pPrev = vKeyToPos.get(prev);
+        const pCur = vKeyToPos.get(cur), pPrev = vKeyToPos.get(prev);
         const dirIn = (pCur && pPrev) ? new THREE.Vector3().subVectors(pCur, pPrev).normalize() : null;
-
         for (const item of nbrs) {
           if (item.nbrKey === prev) continue;
-          if (item.nbrKey === startKa) {
-            isClosed = true;
-            next = startKa;
-            break;
-          }
+          if (isPlanarIntersectionEdge(item.edgeKey)) continue;
+          if (item.nbrKey === startKa) { isClosed = true; next = startKa; break; }
           if (visited.has(item.nbrKey)) continue;
           if (dirIn && vKeyToPos.has(item.nbrKey)) {
             const dirOut = new THREE.Vector3().subVectors(vKeyToPos.get(item.nbrKey), pCur).normalize();
             const score = dirIn.dot(dirOut);
-            if (score > bestScore) {
+            if (score > 0.60 && score > bestScore) {
               bestScore = score;
               next = item.nbrKey;
             }
-          } else if (next === null) {
-            next = item.nbrKey;
           }
         }
       }
-
-      if (next === null || next === startKa) {
-        if (next === startKa) isClosed = true;
-        break;
-      }
+      if (next === null || next === startKa) { if (next === startKa) isClosed = true; break; }
       if (visited.has(next)) break;
+      if (!isChainCircular([...chain, next])) break;
+
       visited.add(next);
       chain.push(next);
       prev = cur;
       cur = next;
     }
 
-    // Walk backward from startKa if not closed
+    // Walk backward if not closed
     if (!isClosed) {
-      cur = startKa;
-      prev = startKb;
+      cur = startKa; prev = startKb;
       while (true) {
         const nbrs = creaseAdjacency.get(cur) || [];
         let next = null;
-
         if (nbrs.length === 1) {
-          if (nbrs[0].nbrKey !== prev && !visited.has(nbrs[0].nbrKey)) {
+          if (nbrs[0].nbrKey !== prev && !visited.has(nbrs[0].nbrKey) && !isPlanarIntersectionEdge(nbrs[0].edgeKey)) {
             next = nbrs[0].nbrKey;
           }
         } else {
           let bestScore = -Infinity;
-          const pCur = vKeyToPos.get(cur);
-          const pPrev = vKeyToPos.get(prev);
+          const pCur = vKeyToPos.get(cur), pPrev = vKeyToPos.get(prev);
           const dirIn = (pCur && pPrev) ? new THREE.Vector3().subVectors(pCur, pPrev).normalize() : null;
-
           for (const item of nbrs) {
             if (item.nbrKey === prev) continue;
+            if (isPlanarIntersectionEdge(item.edgeKey)) continue;
             if (visited.has(item.nbrKey)) continue;
             if (dirIn && vKeyToPos.has(item.nbrKey)) {
               const dirOut = new THREE.Vector3().subVectors(vKeyToPos.get(item.nbrKey), pCur).normalize();
               const score = dirIn.dot(dirOut);
-              if (score > bestScore) {
+              if (score > 0.60 && score > bestScore) {
                 bestScore = score;
                 next = item.nbrKey;
               }
-            } else if (next === null) {
-              next = item.nbrKey;
             }
           }
         }
-
         if (next === null || visited.has(next)) break;
+        if (!isChainCircular([next, ...chain])) break;
+
         visited.add(next);
         chain.unshift(next);
         prev = cur;
@@ -1227,393 +1498,203 @@ export function detectCADCylinderOrCircle(mesh, seedTriangleIndex, hitPoint, cam
       }
     }
 
-    // STRICT VALIDATION 1: A circular hole or cylinder rim MUST have at least 8 vertices if closed, or 6 if an arc.
-    // Rectangles (4 vertices) and triangles (3 vertices) are NEVER circles!
-    if (isClosed && chain.length < 8) continue;
-    if (!isClosed && chain.length < 6) continue;
+    if (isClosed && chain.length < 6) continue;
+    if (!isClosed && chain.length < 4) continue;
 
     const ptsWorld = chain.map(k => vKeyToPos.get(k).clone().applyMatrix4(mesh.matrixWorld));
     const nPts = ptsWorld.length;
 
-    // STRICT VALIDATION 2: Check turn angles along the chain.
-    // In a CAD circular edge, adjacent segments have small turn angles (e.g. 15-22.5 deg; at coarse 8-gon = 45 deg).
-    // A rectangle has sharp 90 deg corners! A triangle has 120 deg.
-    let hasSharpCorner = false;
-    for (let i = 0; i < (isClosed ? nPts : nPts - 2); i++) {
-      const idxPrev = isClosed ? (i - 1 + nPts) % nPts : i;
-      const idxCur = isClosed ? i : i + 1;
-      const idxNext = isClosed ? (i + 1) % nPts : i + 2;
-
-      const pPrev = ptsWorld[idxPrev];
-      const pCur = ptsWorld[idxCur];
-      const pNext = ptsWorld[idxNext];
-
-      const d1 = new THREE.Vector3().subVectors(pCur, pPrev);
-      const d2 = new THREE.Vector3().subVectors(pNext, pCur);
-      const l1 = d1.length();
-      const l2 = d2.length();
-      if (l1 < 1e-6 || l2 < 1e-6) continue;
-
-      const dot = Math.max(-1, Math.min(1, d1.dot(d2) / (l1 * l2)));
-      const turnDeg = Math.acos(dot) * (180 / Math.PI);
-      if (turnDeg > 52.0) {
-        hasSharpCorner = true;
-        break;
-      }
-    }
-    if (hasSharpCorner) continue;
-
-    // STRICT VALIDATION 3: Chord length uniformity along the circular rim.
-    // In a rectangle, width vs height chord lengths differ drastically (e.g. 400mm vs 50mm).
-    let minChord = Infinity, maxChord = 0;
-    for (let i = 0; i < (isClosed ? nPts : nPts - 1); i++) {
-      const ch = ptsWorld[i].distanceTo(ptsWorld[(i + 1) % nPts]);
-      if (ch < minChord) minChord = ch;
-      if (ch > maxChord) maxChord = ch;
-    }
-    if (maxChord > 0 && (minChord / maxChord) < 0.25) {
-      continue;
-    }
-
-    let sumX = 0, sumY = 0, sumZ = 0;
-    ptsWorld.forEach(p => { sumX += p.x; sumY += p.y; sumZ += p.z; });
-    const mean = new THREE.Vector3(sumX / nPts, sumY / nPts, sumZ / nPts);
+    let sx = 0, sy = 0, sz = 0;
+    ptsWorld.forEach(p => { sx += p.x; sy += p.y; sz += p.z; });
+    const mean = new THREE.Vector3(sx / nPts, sy / nPts, sz / nPts);
 
     let fittedNorm = new THREE.Vector3();
     for (let i = 0; i < nPts; i++) {
-      const p1 = ptsWorld[i];
-      const p2 = ptsWorld[(i + 1) % nPts];
-      const v1 = new THREE.Vector3().subVectors(p1, mean);
-      const v2 = new THREE.Vector3().subVectors(p2, mean);
-      const cross = new THREE.Vector3().crossVectors(v1, v2);
-      fittedNorm.add(cross);
+      fittedNorm.add(new THREE.Vector3().crossVectors(ptsWorld[i].clone().sub(mean), ptsWorld[(i + 1) % nPts].clone().sub(mean)));
+    }
+    if (fittedNorm.lengthSq() < 1e-8) continue;
+    fittedNorm.normalize();
+    canonicalizeAxis(fittedNorm);
+
+    const { U, V } = getOrthonormalBasis(fittedNorm);
+    const pts2D = ptsWorld.map(p => ({ u: p.clone().sub(mean).dot(U), v: p.clone().sub(mean).dot(V) }));
+    const fit = fitCircle2D(pts2D);
+    if (!fit || fit.r < 0.5 || fit.relError > 0.035 || fit.maxResidual > Math.max(0.4, fit.r * 0.02)) continue;
+
+    const arcInfo = analyzeCircleArc2D(pts2D, fit);
+    if (!arcInfo) continue;
+    const { isArc, arcSpanDeg, startAngle, endAngle } = arcInfo;
+
+    const rimCenterWorld = mean.clone().addScaledVector(U, fit.uc).addScaledVector(V, fit.vc);
+    const radius = fit.r;
+    const diameter = radius * 2;
+    const centerAxis = rimCenterWorld.clone().sub(fittedNorm.clone().multiplyScalar(rimCenterWorld.dot(fittedNorm)));
+
+    // Flood attached cylinder wall along the rim
+    const cylSeeds = [];
+    const radTol = Math.max(0.6, radius * 0.08);
+
+    for (let i = 0; i < nPts; i++) {
+      const ka = chain[i];
+      const kb = chain[(i + 1) % nPts];
+      const ek = ka < kb ? `${ka}#${kb}` : `${kb}#${ka}`;
+      for (const ti of (edgeToTriangles.get(ek) || [])) {
+        const tri = triangles[ti];
+        const triNormWorld = tri.normal.clone().applyMatrix3(normalMatrix).normalize();
+        if (Math.abs(triNormWorld.dot(fittedNorm)) < 0.35) cylSeeds.push(ti);
+      }
     }
 
-    if (fittedNorm.lengthSq() > 1e-8) {
-      fittedNorm.normalize();
-      canonicalizeAxis(fittedNorm);
+    let depth = 0;
+    let centerWorld = rimCenterWorld.clone();
+    let topCenterWorld = rimCenterWorld.clone();
+    let bottomCenterWorld = rimCenterWorld.clone();
+    let cylTriangles = [];
+    let visitedCyl = new Set();
+    let isHole = true;
+    let cylGeom = null;
 
-      const { U, V } = getOrthonormalBasis(fittedNorm);
-      const pts2D = ptsWorld.map(p => {
-        const d = new THREE.Vector3().subVectors(p, mean);
-        return { u: d.dot(U), v: d.dot(V) };
-      });
+    if (cylSeeds.length > 0) {
+      const cylQueue = [...cylSeeds];
+      cylSeeds.forEach(ti => visitedCyl.add(ti));
+      cylTriangles = cylSeeds.map(ti => triangles[ti]);
 
-      const fit = fitCircle2D(pts2D);
-      if (fit && fit.r > 0.1 && fit.relError < 0.035) {
-        // STRICT VALIDATION 4: Angular distribution around center.
-        // For a closed circle, there must NOT be a large angular gap (> 52 deg) between consecutive vertices.
-        // A rectangle has gaps of 90 deg or 140 deg!
-        const polarAngles = pts2D.map(p => Math.atan2(p.v - fit.vc, p.u - fit.uc)).sort((a, b) => a - b);
-        let maxGap = 0;
-        for (let i = 0; i < polarAngles.length; i++) {
-          const gap = (i === polarAngles.length - 1)
-            ? (polarAngles[0] + 2 * Math.PI - polarAngles[i])
-            : (polarAngles[i + 1] - polarAngles[i]);
-          if (gap > maxGap) maxGap = gap;
-        }
-        const maxGapDeg = maxGap * (180 / Math.PI);
-        if (isClosed && maxGapDeg > 52.0) {
-          continue;
-        }
-        if (!isClosed) {
-          let maxInnerGap = 0;
-          for (let i = 0; i < polarAngles.length - 1; i++) {
-            const g = polarAngles[i + 1] - polarAngles[i];
-            if (g > maxInnerGap) maxInnerGap = g;
-          }
-          if (maxInnerGap * (180 / Math.PI) > 35.0) continue;
-        }
+      while (cylQueue.length > 0 && cylTriangles.length < 20000) {
+        const curIdx = cylQueue.shift();
+        const curTri = triangles[curIdx];
 
-        const rimCenterWorld = mean.clone().addScaledVector(U, fit.uc).addScaledVector(V, fit.vc);
-        const radius = fit.r;
-        const diameter = radius * 2;
+        for (const ek of curTri.edges) {
+          if (creaseEdgeSet.has(ek)) continue;
+          for (const ni of (edgeToTriangles.get(ek) || [])) {
+            if (visitedCyl.has(ni)) continue;
+            const nbr = triangles[ni];
+            const nbrNormWorld = nbr.normal.clone().applyMatrix3(normalMatrix).normalize();
+            if (Math.abs(nbrNormWorld.dot(fittedNorm)) > 0.20) continue;
 
-        // Check if there is an attached cylinder wall along the rim
-        const cylSeeds = [];
-        for (let i = 0; i < nPts; i++) {
-          const ka = chain[i];
-          const kb = chain[(i + 1) % nPts];
-          const ek = ka < kb ? `${ka}#${kb}` : `${kb}#${ka}`;
-          const tris = edgeToTriangles.get(ek) || [];
-          for (const ti of tris) {
-            const tri = triangles[ti];
-            const triNormWorld = tri.normal.clone().applyMatrix3(normalMatrix).normalize();
-            if (Math.abs(triNormWorld.dot(fittedNorm)) < 0.35) {
-              cylSeeds.push(ti);
-            }
-          }
-        }
-
-        let depth = 0;
-        let centerWorld = rimCenterWorld.clone();
-        let topCenterWorld = rimCenterWorld.clone();
-        let bottomCenterWorld = rimCenterWorld.clone();
-        let nearestRimCenterWorld = rimCenterWorld.clone();
-        let otherRimCenterWorld = null;
-        let cylGeom = null;
-        let isHole = true;
-        let visitedCyl = new Set();
-        let cylTriangles = [];
-
-        if (cylSeeds.length > 0) {
-          const cylQueue = [...cylSeeds];
-          cylSeeds.forEach(ti => visitedCyl.add(ti));
-          cylTriangles = cylSeeds.map(ti => triangles[ti]);
-
-          while (cylQueue.length > 0 && cylTriangles.length < 20000) {
-            const curIdx = cylQueue.shift();
-            const curTri = triangles[curIdx];
-
-            for (const ek of curTri.edges) {
-              const nbrs = edgeToTriangles.get(ek) || [];
-              for (const ni of nbrs) {
-                if (visitedCyl.has(ni)) continue;
-                const nbr = triangles[ni];
-                const nbrNormWorld = nbr.normal.clone().applyMatrix3(normalMatrix).normalize();
-                if (Math.abs(nbrNormWorld.dot(fittedNorm)) > 0.35) continue;
-
-                visitedCyl.add(ni);
-                cylTriangles.push(nbr);
-                cylQueue.push(ni);
-              }
-            }
-          }
-
-          // STRICT VALIDATION 5: Validate that the attached wall is actually cylindrical (not flat rectangular sides)
-          const centerAxis = rimCenterWorld.clone().sub(fittedNorm.clone().multiplyScalar(rimCenterWorld.dot(fittedNorm)));
-          let badCentroids = 0;
-          let badNormals = 0;
-          const tempV = new THREE.Vector3();
-
-          for (const tri of cylTriangles) {
-            const triCentroid = new THREE.Vector3();
+            let vertsOk = true;
             for (let k = 0; k < 3; k++) {
-              tempV.fromBufferAttribute(pos, tri.indices[k]).applyMatrix4(mesh.matrixWorld);
-              triCentroid.add(tempV);
-            }
-            triCentroid.multiplyScalar(1 / 3);
-
-            const projOnAxis = centerAxis.clone().addScaledVector(fittedNorm, triCentroid.dot(fittedNorm));
-            const distToAxis = triCentroid.distanceTo(projOnAxis);
-            if (Math.abs(distToAxis - radius) / radius > 0.12) {
-              badCentroids++;
-            }
-
-            const radDir = new THREE.Vector3().subVectors(triCentroid, projOnAxis).normalize();
-            const triNormWorld = tri.normal.clone().applyMatrix3(normalMatrix).normalize();
-            if (Math.abs(triNormWorld.dot(radDir)) < 0.80) {
-              badNormals++;
-            }
-          }
-
-          const isWallCylindrical = (badCentroids <= cylTriangles.length * 0.15) && (badNormals <= cylTriangles.length * 0.20);
-
-          if (isWallCylindrical) {
-            let hMin = Infinity, hMax = -Infinity;
-            const cylPositions = new Float32Array(cylTriangles.length * 9);
-            let cOffset = 0;
-
-            for (const tri of cylTriangles) {
-              for (let k = 0; k < 3; k++) {
-                tempV.fromBufferAttribute(pos, tri.indices[k]).applyMatrix4(mesh.matrixWorld);
-                cylPositions[cOffset++] = tempV.x;
-                cylPositions[cOffset++] = tempV.y;
-                cylPositions[cOffset++] = tempV.z;
-                const h = tempV.dot(fittedNorm);
-                if (h < hMin) hMin = h;
-                if (h > hMax) hMax = h;
-              }
-            }
-
-            depth = Math.max(0, hMax - hMin);
-            const midH = (hMin + hMax) * 0.5;
-            centerWorld = centerAxis.clone().addScaledVector(fittedNorm, midH);
-
-            topCenterWorld = centerAxis.clone().addScaledVector(fittedNorm, hMax);
-            bottomCenterWorld = centerAxis.clone().addScaledVector(fittedNorm, hMin);
-
-            const hitH = hitPoint.dot(fittedNorm);
-            const nearRimH = Math.abs(hitH - hMin) < Math.abs(hitH - hMax) ? hMin : hMax;
-            const farRimH = nearRimH === hMin ? hMax : hMin;
-            nearestRimCenterWorld = centerAxis.clone().addScaledVector(fittedNorm, nearRimH);
-            otherRimCenterWorld = centerAxis.clone().addScaledVector(fittedNorm, farRimH);
-
-            cylGeom = new THREE.BufferGeometry();
-            cylGeom.setAttribute('position', new THREE.BufferAttribute(cylPositions, 3));
-            cylGeom.computeVertexNormals();
-
-            const sampleV = new THREE.Vector3().fromBufferAttribute(pos, cylTriangles[0].indices[0]).applyMatrix4(mesh.matrixWorld);
-            const sampleProj = centerAxis.clone().addScaledVector(fittedNorm, sampleV.dot(fittedNorm));
-            const radDir = new THREE.Vector3().subVectors(sampleV, sampleProj).normalize();
-            const triNormWorld = cylTriangles[0].normal.clone().applyMatrix3(normalMatrix).normalize();
-            isHole = radDir.dot(triNormWorld) < 0;
-          } else {
-            // Wall failed validation -> flat plate or rectangular profile, reset depth
-            cylTriangles = [];
-            visitedCyl = new Set();
-            depth = 0;
-          }
-        }
-
-        return {
-          type: depth > 0.05 ? 'cylinder' : 'circle',
-          isHole,
-          label: depth > 0.05 ? (isHole ? 'Orificio Cilíndrico' : 'Cilindro / Eje') : 'Arista Circular',
-          mesh,
-          radius,
-          diameter,
-          depth,
-          center: centerWorld,
-          rimCenter: nearestRimCenterWorld,
-          otherRimCenter: otherRimCenterWorld,
-          topCenter: topCenterWorld,
-          bottomCenter: bottomCenterWorld,
-          axis: fittedNorm,
-          U,
-          V,
-          cylinderGeometry: cylGeom,
-          boundaryGeometry: null,
-          triangleIndicesSet: visitedCyl.size > 0 ? visitedCyl : new Set([seedTriangleIndex]),
-          trianglesCount: cylTriangles.length > 0 ? cylTriangles.length : chain.length,
-          hitPoint: hitPoint.clone()
-        };
-      }
-    }
-  }
-
-  // 1.5 CHECK: Planar circular face / end cap (e.g. flat circular cap or base of cylinder)
-  const planarFace = extractCADPlanarFace(mesh, seedTriangleIndex, hitPoint, cameraRayDirection);
-  if (planarFace && planarFace.boundaryGeometry) {
-    const bPos = planarFace.boundaryGeometry.attributes.position;
-    if (bPos && bPos.count >= 16) {
-      const factor = 1000;
-      const keyOf = (p) => `${Math.round(p.x * factor)}_${Math.round(p.y * factor)}_${Math.round(p.z * factor)}`;
-      const nodeMap = new Map();
-      const nodes = [];
-      const getOrCreateNode = (p) => {
-        const k = keyOf(p);
-        if (nodeMap.has(k)) return nodeMap.get(k);
-        const id = nodes.length;
-        nodes.push(p);
-        nodeMap.set(k, id);
-        return id;
-      };
-
-      const adj = new Map();
-      const pA = new THREE.Vector3();
-      const pB = new THREE.Vector3();
-      for (let i = 0; i < bPos.count; i += 2) {
-        pA.fromBufferAttribute(bPos, i);
-        pB.fromBufferAttribute(bPos, i + 1);
-        const id1 = getOrCreateNode(pA.clone());
-        const id2 = getOrCreateNode(pB.clone());
-        if (id1 === id2) continue;
-        if (!adj.has(id1)) adj.set(id1, new Set());
-        if (!adj.has(id2)) adj.set(id2, new Set());
-        adj.get(id1).add(id2);
-        adj.get(id2).add(id1);
-      }
-
-      const visitedEdges = new Set();
-      const edgeKey = (a, b) => (a < b ? `${a}_${b}` : `${b}_${a}`);
-
-      for (const [node, neighbors] of adj.entries()) {
-        for (const n of neighbors) {
-          if (visitedEdges.has(edgeKey(node, n))) continue;
-          const loop = [node, n];
-          visitedEdges.add(edgeKey(node, n));
-          let prev = node;
-          let curr = n;
-          let isClosed = false;
-          while (true) {
-            const nextNbrs = Array.from(adj.get(curr) || []).filter(nb => nb !== prev && !visitedEdges.has(edgeKey(curr, nb)));
-            if (nextNbrs.length === 1) {
-              const next = nextNbrs[0];
-              visitedEdges.add(edgeKey(curr, next));
-              loop.push(next);
-              prev = curr;
-              curr = next;
-              if (curr === node) {
-                isClosed = true;
+              tempV.fromBufferAttribute(pos, nbr.indices[k]).applyMatrix4(mesh.matrixWorld);
+              const proj = centerAxis.clone().addScaledVector(fittedNorm, tempV.dot(fittedNorm));
+              if (Math.abs(tempV.distanceTo(proj) - radius) > radTol) {
+                vertsOk = false;
                 break;
               }
-            } else {
-              break;
             }
-          }
+            if (!vertsOk) continue;
 
-          if (isClosed && loop.length >= 8) {
-            const loopPts = loop.map(id => nodes[id]);
-            const norm = planarFace.normal.clone();
-            const { U, V } = getOrthonormalBasis(norm);
-            const pts2D = loopPts.map(p => ({ u: p.dot(U), v: p.dot(V) }));
-            const fit = fitCircle2D(pts2D);
-            if (fit && fit.r >= 0.1 && fit.relError <= 0.035) {
-              const planeConstant = -norm.dot(loopPts[0]);
-              const centerWorld = new THREE.Vector3()
-                .addScaledVector(U, fit.uc)
-                .addScaledVector(V, fit.vc)
-                .addScaledVector(norm, -planeConstant);
-
-              return {
-                type: 'circle',
-                isHole: false,
-                label: 'Cara Circular (Base / Tapa)',
-                mesh,
-                radius: fit.r,
-                diameter: fit.r * 2,
-                depth: 0,
-                center: centerWorld,
-                rimCenter: centerWorld,
-                otherRimCenter: null,
-                topCenter: centerWorld,
-                bottomCenter: centerWorld,
-                axis: norm,
-                U,
-                V,
-                cylinderGeometry: null,
-                boundaryGeometry: planarFace.boundaryGeometry,
-                triangleIndicesSet: planarFace.triangleIndicesSet,
-                trianglesCount: planarFace.trianglesCount,
-                hitPoint: hitPoint.clone()
-              };
-            }
+            visitedCyl.add(ni);
+            cylTriangles.push(nbr);
+            cylQueue.push(ni);
           }
         }
       }
+
+      // Check whether seed triangle actually belongs to this cylinder (or touches its circular rim)
+      const chainEdges = new Set();
+      for (let ci = 0; ci < nPts; ci++) {
+        const ka = chain[ci], kb = chain[(ci + 1) % nPts];
+        chainEdges.add(ka < kb ? `${ka}#${kb}` : `${kb}#${ka}`);
+      }
+      const seedTouchesRim = seedTri.edges.some(ek => chainEdges.has(ek));
+      if (visitedCyl.size > 0) {
+        if (!visitedCyl.has(seedTriangleIndex)) {
+          continue;
+        }
+      } else if (!seedTouchesRim) {
+        continue;
+      }
+
+      let hMin = Infinity, hMax = -Infinity;
+      const cylPositions = new Float32Array(cylTriangles.length * 9);
+      let cOffset = 0;
+      for (const tri of cylTriangles) {
+        for (let k = 0; k < 3; k++) {
+          tempV.fromBufferAttribute(pos, tri.indices[k]).applyMatrix4(mesh.matrixWorld);
+          cylPositions[cOffset++] = tempV.x;
+          cylPositions[cOffset++] = tempV.y;
+          cylPositions[cOffset++] = tempV.z;
+          const h = tempV.dot(fittedNorm);
+          if (h < hMin) hMin = h;
+          if (h > hMax) hMax = h;
+        }
+      }
+      depth = Math.max(0, hMax - hMin);
+      centerWorld = centerAxis.clone().addScaledVector(fittedNorm, (hMin + hMax) * 0.5);
+      topCenterWorld = centerAxis.clone().addScaledVector(fittedNorm, hMax);
+      bottomCenterWorld = centerAxis.clone().addScaledVector(fittedNorm, hMin);
+
+      cylGeom = new THREE.BufferGeometry();
+      cylGeom.setAttribute('position', new THREE.BufferAttribute(cylPositions, 3));
+      cylGeom.computeVertexNormals();
+
+      const sampleV = new THREE.Vector3().fromBufferAttribute(pos, cylTriangles[0].indices[0]).applyMatrix4(mesh.matrixWorld);
+      const sampleProj = centerAxis.clone().addScaledVector(fittedNorm, sampleV.dot(fittedNorm));
+      const radDir = new THREE.Vector3().subVectors(sampleV, sampleProj).normalize();
+      const triNormWorld = cylTriangles[0].normal.clone().applyMatrix3(normalMatrix).normalize();
+      isHole = radDir.dot(triNormWorld) < 0;
     }
+
+    const hitH = (hitPoint || centerWorld).dot(fittedNorm);
+    const nearRimH = Math.abs(hitH - bottomCenterWorld.dot(fittedNorm)) < Math.abs(hitH - topCenterWorld.dot(fittedNorm)) ? bottomCenterWorld.dot(fittedNorm) : topCenterWorld.dot(fittedNorm);
+    const farRimH = nearRimH === bottomCenterWorld.dot(fittedNorm) ? topCenterWorld.dot(fittedNorm) : bottomCenterWorld.dot(fittedNorm);
+    const nearestRimCenterWorld = centerAxis.clone().addScaledVector(fittedNorm, nearRimH);
+    const otherRimCenterWorld = centerAxis.clone().addScaledVector(fittedNorm, farRimH);
+
+    return {
+      type: depth > 0.05 ? 'cylinder' : 'circle',
+      isHole,
+      isArc,
+      spanDeg: arcSpanDeg,
+      startAngle,
+      endAngle,
+      label: depth > 0.05 ? (isHole ? 'Cylindrical Bore' : (isArc ? 'Cylindrical Arc' : 'Cylindrical Shaft')) : (isArc ? 'Circular Arc' : 'Circular Edge'),
+      mesh,
+      radius,
+      diameter,
+      depth,
+      center: centerWorld,
+      rimCenter: nearestRimCenterWorld,
+      otherRimCenter: otherRimCenterWorld,
+      topCenter: topCenterWorld,
+      bottomCenter: bottomCenterWorld,
+      axis: fittedNorm,
+      U,
+      V,
+      cylinderGeometry: cylGeom,
+      boundaryGeometry: null,
+      triangleIndicesSet: visitedCyl.size > 0 ? visitedCyl : new Set([seedTriangleIndex]),
+      trianglesCount: cylTriangles.length || chain.length,
+      hitPoint: hitPoint ? hitPoint.clone() : centerWorld.clone(),
+      method: 'rim'
+    };
   }
 
-  // 2. SECONDARY: Cylinder Wall Detection (when user clicks on a cylindrical wall)
-  // On a cylindrical surface, neighboring facets curve continuously.
+  // 2. SECONDARY: Direct Cylinder Wall Detection
   let candidateAxis = null;
   const bfsQueue = [seedTriangleIndex];
   const bfsVisited = new Set([seedTriangleIndex]);
-  const maxBfsSearch = 256;
+  const localCurvedTriangles = [seedTri];
 
-  while (bfsQueue.length > 0 && bfsVisited.size < maxBfsSearch && !candidateAxis) {
+  while (bfsQueue.length > 0 && bfsVisited.size < 40) {
     const curIdx = bfsQueue.shift();
     const curTri = triangles[curIdx];
 
     for (const ek of curTri.edges) {
-      const nbrs = edgeToTriangles.get(ek) || [];
-      for (const ni of nbrs) {
+      if (creaseEdgeSet.has(ek)) continue;
+      for (const ni of (edgeToTriangles.get(ek) || [])) {
         if (bfsVisited.has(ni)) continue;
         bfsVisited.add(ni);
         const nbr = triangles[ni];
         const dot = seedTri.normal.dot(nbr.normal);
-        // Adjacent facets on a cylinder have dot between 0.70 (coarse 8-gon) and 0.999995
-        if (dot > 0.70 && dot < 0.999995) {
-          const cross = new THREE.Vector3().crossVectors(seedTri.normal, nbr.normal);
-          if (cross.lengthSq() > 1e-6) {
-            candidateAxis = cross.normalize();
-            break;
+        if (dot > 0.70 && dot < 0.9995) {
+          localCurvedTriangles.push(nbr);
+          bfsQueue.push(ni);
+          if (!candidateAxis) {
+            const cross = new THREE.Vector3().crossVectors(seedTri.normal, nbr.normal);
+            if (cross.lengthSq() > 1e-6) candidateAxis = cross.normalize();
           }
         }
-        bfsQueue.push(ni);
       }
-      if (candidateAxis) break;
     }
   }
 
@@ -1622,204 +1703,150 @@ export function detectCADCylinderOrCircle(mesh, seedTriangleIndex, hitPoint, cam
     canonicalizeAxis(worldAxis);
     const { U, V } = getOrthonormalBasis(worldAxis);
 
-    const queue = [seedTriangleIndex];
-    const visited = new Set([seedTriangleIndex]);
-    const cylTriangles = [seedTri];
-    const maxTris = 20000;
-
-    while (queue.length > 0 && cylTriangles.length < maxTris) {
-      const curIdx = queue.shift();
-      const curTri = triangles[curIdx];
-
-      for (const ek of curTri.edges) {
-        const nbrs = edgeToTriangles.get(ek) || [];
-        for (const ni of nbrs) {
-          if (visited.has(ni)) continue;
-          const nbr = triangles[ni];
-          if (Math.abs(nbr.normal.dot(candidateAxis)) > 0.16) continue;
-
-          visited.add(ni);
-          cylTriangles.push(nbr);
-          queue.push(ni);
+    const localVerts = new Map();
+    for (const tri of localCurvedTriangles) {
+      for (const idx of tri.indices) {
+        if (!localVerts.has(idx)) {
+          tempV.fromBufferAttribute(pos, idx).applyMatrix4(mesh.matrixWorld);
+          localVerts.set(idx, tempV.clone());
         }
       }
     }
+    const localFit = fitCircle2D(Array.from(localVerts.values()).map(p => ({ u: p.dot(U), v: p.dot(V) })));
+    if (localFit && localFit.r >= 0.5 && localFit.relError <= 0.035 && localFit.maxResidual <= Math.max(0.4, localFit.r * 0.02)) {
+      const expectedRadius = localFit.r;
+      const centerAxis = new THREE.Vector3().addScaledVector(U, localFit.uc).addScaledVector(V, localFit.vc);
+      const radTol = Math.max(0.6, expectedRadius * 0.08);
 
-    // A real cylinder requires multiple facets
-    if (cylTriangles.length >= 8) {
-      const uniqueVerts = new Map();
-      const tempV = new THREE.Vector3();
+      const queue = [seedTriangleIndex];
+      const visited = new Set([seedTriangleIndex]);
+      const cylTriangles = [seedTri];
 
-      for (const tri of cylTriangles) {
-        for (const idx of tri.indices) {
-          if (!uniqueVerts.has(idx)) {
-            tempV.fromBufferAttribute(pos, idx).applyMatrix4(mesh.matrixWorld);
-            uniqueVerts.set(idx, tempV.clone());
+      while (queue.length > 0 && cylTriangles.length < 20000) {
+        const curIdx = queue.shift();
+        const curTri = triangles[curIdx];
+
+        for (const ek of curTri.edges) {
+          if (creaseEdgeSet.has(ek)) continue;
+          for (const ni of (edgeToTriangles.get(ek) || [])) {
+            if (visited.has(ni)) continue;
+            const nbr = triangles[ni];
+            if (Math.abs(nbr.normal.dot(candidateAxis)) > 0.18) continue;
+
+            let vertsOk = true;
+            for (let k = 0; k < 3; k++) {
+              tempV.fromBufferAttribute(pos, nbr.indices[k]).applyMatrix4(mesh.matrixWorld);
+              const proj = centerAxis.clone().addScaledVector(worldAxis, tempV.dot(worldAxis));
+              if (Math.abs(tempV.distanceTo(proj) - expectedRadius) > radTol) {
+                vertsOk = false;
+                break;
+              }
+            }
+            if (!vertsOk) continue;
+
+            const triCentroid = new THREE.Vector3();
+            for (let k = 0; k < 3; k++) {
+              tempV.fromBufferAttribute(pos, nbr.indices[k]).applyMatrix4(mesh.matrixWorld);
+              triCentroid.add(tempV);
+            }
+            triCentroid.multiplyScalar(1 / 3);
+            const projCent = centerAxis.clone().addScaledVector(worldAxis, triCentroid.dot(worldAxis));
+            const radDir = new THREE.Vector3().subVectors(triCentroid, projCent).normalize();
+            const nbrNormWorld = nbr.normal.clone().applyMatrix3(normalMatrix).normalize();
+            if (Math.abs(nbrNormWorld.dot(radDir)) < 0.78) continue;
+
+            visited.add(ni);
+            cylTriangles.push(nbr);
+            queue.push(ni);
           }
         }
       }
 
-      if (uniqueVerts.size >= 8) {
-        const pts2D = [];
+      if (cylTriangles.length >= 4) {
+        const allVerts = new Map();
         let hMin = Infinity, hMax = -Infinity;
+        for (const tri of cylTriangles) {
+          for (const idx of tri.indices) {
+            if (!allVerts.has(idx)) {
+              tempV.fromBufferAttribute(pos, idx).applyMatrix4(mesh.matrixWorld);
+              allVerts.set(idx, tempV.clone());
+            }
+          }
+        }
 
-        for (const p of uniqueVerts.values()) {
-          const u = p.dot(U);
-          const v = p.dot(V);
+        const allPts2D = [];
+        for (const p of allVerts.values()) {
+          allPts2D.push({ u: p.dot(U), v: p.dot(V), p });
           const h = p.dot(worldAxis);
-          pts2D.push({ u, v, h, p });
           if (h < hMin) hMin = h;
           if (h > hMax) hMax = h;
         }
 
-        const fit = fitCircle2D(pts2D);
-        if (fit && fit.r >= 0.1 && fit.relError <= 0.035) {
-          // STRICT VALIDATION 1: Unique cross-section vertices (quantized by 0.1% of radius)
-          const quant2D = Math.max(1e-4, fit.r * 1e-3);
-          const unique2DMap = new Map();
-          for (const pt of pts2D) {
-            const k = `${Math.round(pt.u / quant2D)}_${Math.round(pt.v / quant2D)}`;
-            if (!unique2DMap.has(k)) {
-              unique2DMap.set(k, { u: pt.u, v: pt.v });
+        const finalFit = fitCircle2D(allPts2D);
+        if (finalFit && finalFit.r >= 0.5 && finalFit.relError <= 0.035 && finalFit.maxResidual <= Math.max(0.4, finalFit.r * 0.02)) {
+          const arcInfo = analyzeCircleArc2D(allPts2D, finalFit);
+          if (arcInfo) {
+            const { isArc, arcSpanDeg, startAngle, endAngle } = arcInfo;
+            const radius = finalFit.r;
+            const diameter = radius * 2;
+            const depth = Math.max(0.01, hMax - hMin);
+            const refinedCenterAxis = new THREE.Vector3().addScaledVector(U, finalFit.uc).addScaledVector(V, finalFit.vc);
+            const centerWorld = refinedCenterAxis.clone().addScaledVector(worldAxis, (hMin + hMax) * 0.5);
+
+            const sampleV = allPts2D[0].p;
+            const sampleProj = refinedCenterAxis.clone().addScaledVector(worldAxis, sampleV.dot(worldAxis));
+            const radDir = new THREE.Vector3().subVectors(sampleV, sampleProj).normalize();
+            const seedNormalWorld = seedTri.normal.clone().applyMatrix3(normalMatrix).normalize();
+            const isHole = radDir.dot(seedNormalWorld) < 0;
+
+            const hitH = (hitPoint || centerWorld).dot(worldAxis);
+            const nearRimH = Math.abs(hitH - hMin) < Math.abs(hitH - hMax) ? hMin : hMax;
+            const farRimH = nearRimH === hMin ? hMax : hMin;
+            const rimCenterWorld = refinedCenterAxis.clone().addScaledVector(worldAxis, nearRimH);
+            const otherRimCenterWorld = refinedCenterAxis.clone().addScaledVector(worldAxis, farRimH);
+
+            const cylPositions = new Float32Array(cylTriangles.length * 9);
+            let cOffset = 0;
+            for (const tri of cylTriangles) {
+              for (let k = 0; k < 3; k++) {
+                tempV.fromBufferAttribute(pos, tri.indices[k]).applyMatrix4(mesh.matrixWorld);
+                cylPositions[cOffset++] = tempV.x;
+                cylPositions[cOffset++] = tempV.y;
+                cylPositions[cOffset++] = tempV.z;
+              }
             }
+            const cylGeom = new THREE.BufferGeometry();
+            cylGeom.setAttribute('position', new THREE.BufferAttribute(cylPositions, 3));
+            cylGeom.computeVertexNormals();
+
+            return {
+              type: 'cylinder',
+              isHole,
+              isArc,
+              spanDeg: arcSpanDeg,
+              startAngle,
+              endAngle,
+              label: isHole ? 'Cylindrical Bore' : (isArc ? 'Cylindrical Arc' : 'Cylindrical Shaft'),
+              mesh,
+              radius,
+              diameter,
+              depth,
+              center: centerWorld,
+              rimCenter: rimCenterWorld,
+              otherRimCenter: otherRimCenterWorld,
+              topCenter: refinedCenterAxis.clone().addScaledVector(worldAxis, hMax),
+              bottomCenter: refinedCenterAxis.clone().addScaledVector(worldAxis, hMin),
+              axis: worldAxis,
+              U,
+              V,
+              cylinderGeometry: cylGeom,
+              boundaryGeometry: null,
+              triangleIndicesSet: visited,
+              trianglesCount: cylTriangles.length,
+              hitPoint: hitPoint ? hitPoint.clone() : centerWorld.clone(),
+              method: 'wall'
+            };
           }
-          const uniqueCrossPts = Array.from(unique2DMap.values());
-          // A rectangle only has 4 unique cross-section points! A CAD cylinder has >= 8.
-          if (uniqueCrossPts.length < 8) {
-            return null;
-          }
-
-          // STRICT VALIDATION 2: Angular distribution of unique cross-section points
-          const polarAngles = uniqueCrossPts.map(p => Math.atan2(p.v - fit.vc, p.u - fit.uc)).sort((a, b) => a - b);
-          let maxCrossGap = 0;
-          for (let i = 0; i < polarAngles.length; i++) {
-            const gap = (i === polarAngles.length - 1)
-              ? (polarAngles[0] + 2 * Math.PI - polarAngles[i])
-              : (polarAngles[i + 1] - polarAngles[i]);
-            if (gap > maxCrossGap) maxCrossGap = gap;
-          }
-          const maxCrossGapDeg = maxCrossGap * (180 / Math.PI);
-          // If closed cylinder: max gap between adjacent facets <= 52 deg (rectangle has 90 or 140 deg!)
-          if (maxCrossGapDeg > 52.0) {
-            // Check if it's a valid open arc / fillet
-            let maxArcInnerGap = 0;
-            for (let i = 0; i < polarAngles.length - 1; i++) {
-              const g = polarAngles[i + 1] - polarAngles[i];
-              if (g > maxArcInnerGap) maxArcInnerGap = g;
-            }
-            const totalSpanDeg = (polarAngles[polarAngles.length - 1] - polarAngles[0]) * (180 / Math.PI);
-            if (maxArcInnerGap * (180 / Math.PI) > 55.0 || totalSpanDeg < 45.0 || uniqueCrossPts.length < 6) {
-              return null;
-            }
-          }
-
-          const radius = fit.r;
-          const diameter = radius * 2;
-          const depth = Math.max(0.01, hMax - hMin);
-
-          const centerAxis = new THREE.Vector3().addScaledVector(U, fit.uc).addScaledVector(V, fit.vc);
-
-          // STRICT VALIDATION 3: Centroid distance of all triangles to cylinder axis
-          let badCentroids = 0;
-          for (const tri of cylTriangles) {
-            const triCentroid = new THREE.Vector3();
-            for (let k = 0; k < 3; k++) {
-              tempV.fromBufferAttribute(pos, tri.indices[k]).applyMatrix4(mesh.matrixWorld);
-              triCentroid.add(tempV);
-            }
-            triCentroid.multiplyScalar(1 / 3);
-
-            const projOnAxis = centerAxis.clone().addScaledVector(worldAxis, triCentroid.dot(worldAxis));
-            const distToAxis = triCentroid.distanceTo(projOnAxis);
-            if (Math.abs(distToAxis - radius) / radius > 0.12) {
-              badCentroids++;
-            }
-          }
-          if (badCentroids > cylTriangles.length * 0.12) {
-            return null;
-          }
-
-          // STRICT VALIDATION 4: Normal radial alignment and normal diversity
-          const normBins = new Set();
-          let badNormals = 0;
-          for (const tri of cylTriangles) {
-            const triCentroid = new THREE.Vector3();
-            for (let k = 0; k < 3; k++) {
-              tempV.fromBufferAttribute(pos, tri.indices[k]).applyMatrix4(mesh.matrixWorld);
-              triCentroid.add(tempV);
-            }
-            triCentroid.multiplyScalar(1 / 3);
-
-            const projOnAxis = centerAxis.clone().addScaledVector(worldAxis, triCentroid.dot(worldAxis));
-            const radDir = new THREE.Vector3().subVectors(triCentroid, projOnAxis).normalize();
-            const triNormWorld = tri.normal.clone().applyMatrix3(normalMatrix).normalize();
-
-            if (Math.abs(triNormWorld.dot(radDir)) < 0.82) {
-              badNormals++;
-            }
-
-            const nU = triNormWorld.dot(U);
-            const nV = triNormWorld.dot(V);
-            normBins.add(Math.round(Math.atan2(nV, nU) / (Math.PI / 12)));
-          }
-          if (badNormals > cylTriangles.length * 0.15 || normBins.size < 4) {
-            return null;
-          }
-
-          const midHeight = (hMin + hMax) * 0.5;
-          const centerWorld = centerAxis.clone().addScaledVector(worldAxis, midHeight);
-
-          const hitH = hitPoint.dot(worldAxis);
-          const nearRimH = Math.abs(hitH - hMin) < Math.abs(hitH - hMax) ? hMin : hMax;
-          const farRimH = nearRimH === hMin ? hMax : hMin;
-          const rimCenterWorld = centerAxis.clone().addScaledVector(worldAxis, nearRimH);
-          const otherRimCenterWorld = centerAxis.clone().addScaledVector(worldAxis, farRimH);
-          const topCenter = centerAxis.clone().addScaledVector(worldAxis, hMax);
-          const bottomCenter = centerAxis.clone().addScaledVector(worldAxis, hMin);
-
-          const sampleV = pts2D[0].p;
-          const sampleProj = centerAxis.clone().addScaledVector(worldAxis, sampleV.dot(worldAxis));
-          const radDir = new THREE.Vector3().subVectors(sampleV, sampleProj).normalize();
-          const seedNormalWorld = seedTri.normal.clone().applyMatrix3(normalMatrix).normalize();
-          const isHole = radDir.dot(seedNormalWorld) < 0;
-
-          const vertexPositions = new Float32Array(cylTriangles.length * 9);
-          let vOffset = 0;
-          for (const tri of cylTriangles) {
-            for (let k = 0; k < 3; k++) {
-              tempV.fromBufferAttribute(pos, tri.indices[k]).applyMatrix4(mesh.matrixWorld);
-              vertexPositions[vOffset++] = tempV.x;
-              vertexPositions[vOffset++] = tempV.y;
-              vertexPositions[vOffset++] = tempV.z;
-            }
-          }
-
-          const cylinderGeometry = new THREE.BufferGeometry();
-          cylinderGeometry.setAttribute('position', new THREE.BufferAttribute(vertexPositions, 3));
-          cylinderGeometry.computeVertexNormals();
-
-          return {
-            type: 'cylinder',
-            isHole,
-            label: isHole ? 'Orificio Cilíndrico' : 'Cilindro / Eje',
-            mesh,
-            radius,
-            diameter,
-            depth,
-            center: centerWorld,
-            rimCenter: rimCenterWorld,
-            otherRimCenter: otherRimCenterWorld,
-            topCenter,
-            bottomCenter,
-            axis: worldAxis,
-            U,
-            V,
-            cylinderGeometry,
-            boundaryGeometry: null,
-            triangleIndicesSet: visited,
-            trianglesCount: cylTriangles.length,
-            hitPoint: hitPoint.clone()
-          };
         }
       }
     }
@@ -1844,6 +1871,9 @@ export class MeasurementTool {
     this.badges = [];
     this.statusPrompt = '';
 
+    // CAD Debug logging flag (false = silent production console, true = verbose diagnostic logs)
+    this.debug = false;
+
     // 3D Depth & X-Ray behavior:
     // When false (default): respects realistic 3D occlusion (markers don't blindly shine through solid walls).
     // When true: X-Ray mode (measurements always visible through geometry).
@@ -1852,9 +1882,7 @@ export class MeasurementTool {
     // Click debouncing
     this.lastClickTime = 0;
     this.raycaster = new THREE.Raycaster();
-
-    // Backup of controls mouse buttons to restore on deactivate
-    this._savedMouseButtons = null;
+    this._tempOrigin = new THREE.Vector3();
 
     // 3D Visual Root Group
     this.rootGroup = new THREE.Group();
@@ -1922,6 +1950,7 @@ export class MeasurementTool {
     this._pointerDownPos = null;
     this._pointerDownTime = 0;
     this._pointerMoved = false;
+    this._moveRaf = null;
 
     this._onPointerDown = (event) => {
       if (event.button === 0) {
@@ -1937,12 +1966,53 @@ export class MeasurementTool {
           this._pointerMoved = true;
         }
       }
-      this.onPointerMove(event);
+
+      // If camera is navigating, rotating, or modifier keys are pressed: SKIP raycasting completely!
+      const isNavModifier = event.shiftKey || event.altKey || (this.viewer && (this.viewer.isShiftDown || this.viewer.isAltDown));
+      if (event.buttons !== 0 || isNavModifier || (this.viewer && (this.viewer._isNavigating || this.viewer._hasCameraMoved))) {
+        if (this.snapMarker) this.snapMarker.visible = false;
+        if (this.snapMarkerRing) this.snapMarkerRing.visible = false;
+        this.clearHoverFace();
+        return;
+      }
+
+      if (this._moveRaf) return;
+      this._moveRaf = requestAnimationFrame(() => {
+        this._moveRaf = null;
+        this.onPointerMove(event);
+      });
     };
     this._onClick = this.onClick.bind(this);
 
     this.isDarkTheme = !!(viewer && viewer.isDarkTheme);
     this.onUpdateCallback = null;
+  }
+
+  /**
+   * Diagnostic CAD debug logger:
+   * Silent by default. Activated dynamically via:
+   *   window.__CAD_DEBUG__ = true
+   *   or localStorage.setItem('cad_debug', 'true')
+   *   or window.enableCADDebug(true)
+   */
+  log(...args) {
+    if (
+      this.debug ||
+      (typeof window !== 'undefined' &&
+        (window.__CAD_DEBUG__ || window.localStorage?.getItem('cad_debug') === 'true'))
+    ) {
+      console.log('[CAD Measure]', ...args);
+    }
+  }
+
+  warn(...args) {
+    if (
+      this.debug ||
+      (typeof window !== 'undefined' &&
+        (window.__CAD_DEBUG__ || window.localStorage?.getItem('cad_debug') === 'true'))
+    ) {
+      console.warn('[CAD Measure]', ...args);
+    }
   }
 
   getDimensionColor() {
@@ -2002,14 +2072,9 @@ export class MeasurementTool {
       this.scene.add(this.rootGroup);
     }
 
-    // LOCK OrbitControls left-click while measuring so clicks NEVER jerk or rotate the scene!
-    if (this.viewer && this.viewer.controls) {
-      this._savedMouseButtons = { ...this.viewer.controls.mouseButtons };
-      this.viewer.controls.mouseButtons = {
-        LEFT: null, // Left click is purely for CAD feature picking!
-        MIDDLE: THREE.MOUSE.DOLLY, // Middle click or scroll wheel zooms
-        RIGHT: THREE.MOUSE.ROTATE // Right click orbits/rotates the camera freely
-      };
+    // Configure viewer navigation for CAD measurement mode
+    if (this.viewer && typeof this.viewer.applyNavigationStyle === 'function') {
+      this.viewer.applyNavigationStyle();
     }
 
     const dom = this.renderer?.domElement;
@@ -2017,16 +2082,25 @@ export class MeasurementTool {
       dom.addEventListener('pointerdown', this._onPointerDown, false);
       dom.addEventListener('pointermove', this._onPointerMove, false);
       dom.addEventListener('click', this._onClick, false);
-      dom.style.cursor = 'crosshair';
+      if (this.viewer && typeof this.viewer.updateCursor === 'function') {
+        this.viewer.updateCursor();
+      } else {
+        dom.style.cursor = 'crosshair';
+      }
     }
 
     this.updateDefaultPrompt();
-    console.log('[CAD Measure] Activated in mode:', this.mode, 'Camera ready.');
+    this.log('Activated in mode:', this.mode, 'Camera ready.');
     this.emitUpdate();
   }
 
   deactivate() {
     if (!this.isActive) return;
+
+    if (this._moveRaf) {
+      cancelAnimationFrame(this._moveRaf);
+      this._moveRaf = null;
+    }
 
     // Commit any completed measurement before closing if user wants to keep measurements
     if (this.keepMeasurementsOnExit) {
@@ -2047,10 +2121,9 @@ export class MeasurementTool {
     if (this.snapMarkerRing) this.snapMarkerRing.visible = false;
     this.clearHoverFace();
 
-    // Restore standard OrbitControls mouse buttons
-    if (this.viewer && this.viewer.controls && this._savedMouseButtons) {
-      this.viewer.controls.mouseButtons = { ...this._savedMouseButtons };
-      this._savedMouseButtons = null;
+    // Restore viewer navigation style
+    if (this.viewer && typeof this.viewer.applyNavigationStyle === 'function') {
+      this.viewer.applyNavigationStyle();
     }
 
     const dom = this.renderer?.domElement;
@@ -2058,19 +2131,23 @@ export class MeasurementTool {
       dom.removeEventListener('pointerdown', this._onPointerDown, false);
       dom.removeEventListener('pointermove', this._onPointerMove, false);
       dom.removeEventListener('click', this._onClick, false);
-      dom.style.cursor = 'default';
+      if (this.viewer && typeof this.viewer.updateCursor === 'function') {
+        this.viewer.updateCursor();
+      } else {
+        dom.style.cursor = 'default';
+      }
     }
     this._pointerDownPos = null;
     this._pointerMoved = false;
 
-    console.log('[CAD Measure] Deactivated. Standard navigation restored. Active saved cotas:', this.savedMeasurements.length);
+    this.log('Deactivated. Standard navigation restored. Active saved dimensions:', this.savedMeasurements.length);
     this.emitUpdate();
   }
 
   setMode(mode) {
     this.mode = mode;
     this.reset();
-    console.log('[CAD Measure] Mode switched to:', mode);
+    this.log('Mode switched to:', mode);
   }
 
   setXray(enabled) {
@@ -2081,8 +2158,45 @@ export class MeasurementTool {
     if (this.snapMarkerRing && this.snapMarkerRing.material) {
       this.snapMarkerRing.material.depthTest = !this.xray;
     }
-    console.log('[CAD Measure] X-Ray mode:', this.xray);
+    this.log('X-Ray mode:', this.xray);
     this.refreshVisuals();
+  }
+
+  dispatchPairMeasurement(sel1, sel2) {
+    if (!sel1 || !sel2) return;
+    if (sel1.cylData && sel2.cylData) {
+      this.computeCylindersMeasurement(sel1.cylData, sel2.cylData);
+    } else if (sel1.cylData && sel2.edgeData) {
+      this.computeLineAndCylinderMeasurement(sel2.edgeData, sel1.cylData);
+    } else if (sel1.edgeData && sel2.cylData) {
+      this.computeLineAndCylinderMeasurement(sel1.edgeData, sel2.cylData);
+    } else if (sel1.cylData && sel2.faceData) {
+      this.computePlaneAndCylinderMeasurement(sel2.faceData, sel1.cylData);
+    } else if (sel1.faceData && sel2.cylData) {
+      this.computePlaneAndCylinderMeasurement(sel1.faceData, sel2.cylData);
+    } else if (sel1.cylData && (sel2.type === 'vertex' || sel2.point)) {
+      this.computePointAndCylinderMeasurement(sel2.point, sel1.cylData);
+    } else if ((sel1.type === 'vertex' || sel1.point) && sel2.cylData) {
+      this.computePointAndCylinderMeasurement(sel1.point, sel2.cylData);
+    } else if (sel1.edgeData && sel2.edgeData) {
+      this.computeLinesMeasurement(sel1.edgeData, sel2.edgeData);
+    } else if (sel1.edgeData && sel2.faceData) {
+      this.computeLineAndPlaneMeasurement(sel1.edgeData, sel2.faceData);
+    } else if (sel1.faceData && sel2.edgeData) {
+      this.computeLineAndPlaneMeasurement(sel2.edgeData, sel1.faceData);
+    } else if (sel1.edgeData && (sel2.type === 'vertex' || sel2.point)) {
+      this.computeLineAndPointMeasurement(sel1.edgeData, sel2.point);
+    } else if ((sel1.type === 'vertex' || sel1.point) && sel2.edgeData) {
+      this.computeLineAndPointMeasurement(sel2.edgeData, sel1.point);
+    } else if (sel1.faceData && sel2.faceData) {
+      this.computePlanesMeasurement(sel1, sel2);
+    } else if (sel1.faceData && (sel2.type === 'vertex' || sel2.point)) {
+      this.computePointAndPlaneMeasurement(sel2.point, sel1.faceData);
+    } else if ((sel1.type === 'vertex' || sel1.point) && sel2.faceData) {
+      this.computePointAndPlaneMeasurement(sel1.point, sel2.faceData);
+    } else {
+      this.computeDistanceMeasurement(sel1, sel2);
+    }
   }
 
   refreshVisuals() {
@@ -2106,49 +2220,14 @@ export class MeasurementTool {
     if (snap2) {
       if (snap2.cylData) {
         this.selectionGroup.add(this.renderCylinderHighlight(snap2.cylData, COLOR_ITEM2, false, '2'));
-        if (snap1.cylData) {
-          this.computeCylindersMeasurement(snap1.cylData, snap2.cylData);
-        } else if (snap1.edgeData) {
-          this.computeLineAndCylinderMeasurement(snap1.edgeData, snap2.cylData);
-        } else if (snap1.faceData) {
-          this.computePlaneAndCylinderMeasurement(snap1.faceData, snap2.cylData);
-        } else if (snap1.point) {
-          this.computePointAndCylinderMeasurement(snap1.point, snap2.cylData);
-        }
       } else if (snap2.edgeData) {
         this.selectionGroup.add(this.renderCADEdgeHighlight(snap2.edgeData, COLOR_ITEM2, false, '2'));
-        if (snap1.edgeData) {
-          this.computeLinesMeasurement(snap1.edgeData, snap2.edgeData);
-        } else if (snap1.faceData) {
-          this.computeLineAndPlaneMeasurement(snap2.edgeData, snap1.faceData);
-        } else if (snap1.cylData) {
-          this.computeLineAndCylinderMeasurement(snap2.edgeData, snap1.cylData);
-        } else if (snap1.point) {
-          this.computeLineAndPointMeasurement(snap2.edgeData, snap1.point);
-        }
       } else if (snap2.faceData) {
         this.selectionGroup.add(this.renderCADFaceHighlight(snap2.faceData, COLOR_ITEM2, false, '2'));
-        if (snap1.faceData) {
-          this.computePlanesMeasurement(snap1, snap2);
-        } else if (snap1.edgeData) {
-          this.computeLineAndPlaneMeasurement(snap1.edgeData, snap2.faceData);
-        } else if (snap1.cylData) {
-          this.computePlaneAndCylinderMeasurement(snap2.faceData, snap1.cylData);
-        } else if (snap1.point) {
-          this.computePointAndPlaneMeasurement(snap1.point, snap2.faceData);
-        }
       } else if (snap2.point) {
         this.renderPointMarker(snap2.point, COLOR_ITEM2, '2');
-        if (snap1.edgeData) {
-          this.computeLineAndPointMeasurement(snap1.edgeData, snap2.point);
-        } else if (snap1.faceData) {
-          this.computePointAndPlaneMeasurement(snap2.point, snap1.faceData);
-        } else if (snap1.cylData) {
-          this.computePointAndCylinderMeasurement(snap2.point, snap1.cylData);
-        } else {
-          this.computeDistanceMeasurement(snap1, snap2);
-        }
       }
+      this.dispatchPairMeasurement(snap1, snap2);
     }
   }
 
@@ -2167,15 +2246,15 @@ export class MeasurementTool {
 
   updateDefaultPrompt() {
     if (this.mode === 'planes') {
-      this.statusPrompt = 'Haz clic en la primera cara plana...';
+      this.statusPrompt = 'Click on the first planar face...';
     } else if (this.mode === 'lines') {
-      this.statusPrompt = 'Haz clic en la primera arista o línea recta...';
+      this.statusPrompt = 'Click on the first edge or straight line...';
     } else if (this.mode === 'radius') {
-      this.statusPrompt = 'Haz clic en un orificio cilíndrico o arista curva...';
+      this.statusPrompt = 'Click on a cylindrical bore or curved edge...';
     } else if (this.mode === 'distance') {
-      this.statusPrompt = 'Haz clic en el primer punto sobre el modelo 3D...';
+      this.statusPrompt = 'Click on the first 3D point on the model...';
     } else {
-      this.statusPrompt = 'Haz clic en cualquier punto, arista, orificio o cara para medir...';
+      this.statusPrompt = 'Click on any face, edge, bore or point to measure...';
     }
   }
 
@@ -2377,13 +2456,89 @@ export class MeasurementTool {
     return 100;
   }
 
-  getSnapThreshold(worldPoint) {
-    if (!this.camera || !this.renderer) return 5.0;
-    const camDist = this.camera.position.distanceTo(worldPoint);
+  /**
+   * Calculates world units (millimeters) per screen pixel at a given 3D world point.
+   * Handles perspective and orthographic camera projections smoothly.
+   */
+  getWorldUnitsPerPixel(worldPoint) {
+    if (!this.camera || !this.renderer) return 0.05;
+    const dom = this.renderer.domElement;
+    const canvasHeight = Math.max(100, dom?.clientHeight || window.innerHeight);
+    if (this.camera.isOrthographicCamera) {
+      const zoom = Math.max(1e-4, this.camera.zoom || 1.0);
+      return Math.abs(this.camera.top - this.camera.bottom) / (zoom * canvasHeight);
+    }
+    const pt = worldPoint || this.viewer?.controls?.target || this._tempOrigin;
+    const camDist = Math.max(0.1, this.camera.position.distanceTo(pt));
     const fovRad = ((this.camera.fov || 45) * Math.PI) / 180.0;
-    const canvasHeight = Math.max(100, this.renderer.domElement.clientHeight);
-    const worldPerPixel = (2.0 * Math.tan(fovRad / 2.0) * camDist) / canvasHeight;
-    return Math.max(1.0, Math.min(25.0, worldPerPixel * 16.0));
+    return (2.0 * Math.tan(fovRad / 2.0) * camDist) / canvasHeight;
+  }
+
+  /**
+   * Dynamically scales a CAD highlight/dimension mesh (rod cylinder or marker sphere)
+   * so that it retains an optimal, clean pixel thickness on screen and never
+   * overpowers small features or swallows short edges.
+   */
+  updateAdaptiveMesh(mesh) {
+    if (!mesh || !mesh.userData || !mesh.userData.adaptive) return;
+    const ad = mesh.userData.adaptive;
+
+    const wpp = this.getWorldUnitsPerPixel(ad.worldPoint);
+
+    // Adaptive Normal vector arrow: adapts to zoom (screen pixels) and caps to face dimensions
+    if (ad.type === 'arrow') {
+      let targetLen = wpp * (ad.targetPixels || 34.0);
+
+      // Proportionally adapt to face size: arrow never exceeds the face's minimum span
+      if (ad.featureLength > 0 && ad.maxRatio > 0) {
+        targetLen = Math.min(targetLen, ad.featureLength * ad.maxRatio);
+      }
+
+      const minW = ad.minWorld !== undefined ? ad.minWorld : 0.06;
+      const maxW = ad.maxWorld !== undefined ? ad.maxWorld : 14.0;
+      targetLen = Math.max(minW, Math.min(maxW, targetLen));
+
+      const s = targetLen / (ad.baseLength || 10.0);
+      mesh.scale.set(s, s, s);
+      return;
+    }
+
+    let targetR = wpp * (ad.targetPixels || 2.0);
+
+    // Dynamic capping based on feature size (edge length, hole radius, etc.)
+    if (ad.featureLength > 0 && ad.maxRatio > 0) {
+      targetR = Math.min(targetR, ad.featureLength * ad.maxRatio);
+    }
+
+    const minW = ad.minWorld !== undefined ? ad.minWorld : 0.015;
+    const maxW = ad.maxWorld !== undefined ? ad.maxWorld : 2.0;
+    targetR = Math.max(minW, Math.min(maxW, targetR));
+
+    const s = targetR / (ad.baseRadius || 1.0);
+    if (ad.type === 'rod') {
+      mesh.scale.set(s, 1.0, s);
+    } else {
+      mesh.scale.set(s, s, s);
+    }
+  }
+
+  /**
+   * Traverses all active measurement and hover groups to dynamically adapt
+   * line widths and marker handle sizes as the camera zooms or moves.
+   */
+  updateAdaptiveVisualScales() {
+    if (!this.camera || !this.renderer || !this.rootGroup) return;
+
+    this.rootGroup.traverse((obj) => {
+      if (obj && obj.userData && obj.userData.adaptive) {
+        this.updateAdaptiveMesh(obj);
+      }
+    });
+  }
+
+  getSnapThreshold(worldPoint) {
+    const wpp = this.getWorldUnitsPerPixel(worldPoint);
+    return Math.max(1.0, Math.min(25.0, wpp * 16.0));
   }
 
   getPointerNDC(event) {
@@ -2429,6 +2584,7 @@ export class MeasurementTool {
   onClick(event) {
     if (!this.isActive || !this.viewer || !this.viewer.obj || !this.camera) return;
     if (event.button !== undefined && event.button !== 0) return; // Only left-click
+    if (event.shiftKey || event.altKey) return; // Do not pick CAD features if navigating with Shift or Alt!
 
     // Reject drag, long-press hold, or camera navigation
     if (this._pointerMoved) return;
@@ -2498,35 +2654,72 @@ export class MeasurementTool {
             const firstHitDist = validHits.length > 0 ? validHits[0].distance : Infinity;
             if (firstHitDist >= cutDist - 1.0) {
               const threshold = this.getSnapThreshold(hitPlanePt);
+              const isRadiusMode = (this.mode === 'radius');
+              const hitMesh = validHits.length > 0 ? validHits[0].object : null;
+
+              let bestCirc = null;
+              let bestScore = Infinity;
+              let bestIsNearRim = false;
+              let bestRimPt = null;
+
               for (let c = 0; c < cutCircles.length; c++) {
                 const circ = cutCircles[c];
                 const distToCenter = hitPlanePt.distanceTo(circ.center);
                 const distToRim = Math.abs(distToCenter - circ.radius);
-
-                // In radius mode, snap anywhere inside the circular slice or near circumference
-                // In other modes, snap within threshold of circumference
-                const isRadiusMode = (this.mode === 'radius');
                 const isNearCircumference = distToRim <= threshold * 1.5;
-                const isInsideCap = isRadiusMode && (distToCenter <= circ.radius + threshold);
+                const isInside = distToCenter <= (circ.radius + 1e-4);
+                const isMeshMatch = (hitMesh && circ.mesh === hitMesh);
 
-                if (isNearCircumference || isInsideCap) {
-                  const radVec = hitPlanePt.clone().sub(circ.center);
-                  const radLen = radVec.length();
-                  const rimPt = radLen > 1e-4
-                    ? circ.center.clone().addScaledVector(radVec.normalize(), circ.radius)
-                    : circ.center.clone().addScaledVector(circ.U, circ.radius);
-
-                  return {
-                    type: 'circle',
-                    point: isNearCircumference ? rimPt : circ.center.clone(),
-                    normal: circ.axis.clone(),
-                    cutCircle: circ,
-                    cylData: circ,
-                    edgeData: circ.pathEdges && circ.pathEdges.length > 0 ? circ.pathEdges[0] : null,
-                    rawHit: { object: circ.mesh, point: hitPlanePt.clone(), faceIndex: 0 },
-                    isCutCircle: true
-                  };
+                if (isNearCircumference) {
+                  // User is aiming at a circular rim / edge
+                  // Primary metric: distance to rim (closer rim wins)
+                  // If rims are almost identical (e.g. tight clearance), matching the hit mesh gives tie-break bonus
+                  const meshBonus = isMeshMatch ? -0.15 * threshold : 0;
+                  const score = distToRim + meshBonus;
+                  if (bestCirc === null || !bestIsNearRim || score < bestScore) {
+                    bestCirc = circ;
+                    bestScore = score;
+                    bestIsNearRim = true;
+                    const radVec = hitPlanePt.clone().sub(circ.center);
+                    const radLen = radVec.length();
+                    bestRimPt = radLen > 1e-4
+                      ? circ.center.clone().addScaledVector(radVec.normalize(), circ.radius)
+                      : circ.center.clone().addScaledVector(circ.U, circ.radius);
+                  }
+                } else if (isRadiusMode && !bestIsNearRim) {
+                  // User is hovering inside circular disk in radius mode
+                  if (isInside) {
+                    // When hovering inside concentric disks (e.g. pin inside hole),
+                    // the cursor is over the innermost enclosing disk (the pin!).
+                    // Mesh match confirms the exact part under the ray.
+                    const score = (isMeshMatch ? 0 : 100000) + circ.radius;
+                    if (bestCirc === null || score < bestScore) {
+                      bestCirc = circ;
+                      bestScore = score;
+                      bestIsNearRim = false;
+                    }
+                  } else if (distToCenter <= circ.radius + threshold * 0.75) {
+                    const score = 200000 + distToRim;
+                    if (bestCirc === null || score < bestScore) {
+                      bestCirc = circ;
+                      bestScore = score;
+                      bestIsNearRim = false;
+                    }
+                  }
                 }
+              }
+
+              if (bestCirc) {
+                return {
+                  type: 'circle',
+                  point: bestIsNearRim && bestRimPt ? bestRimPt : bestCirc.center.clone(),
+                  normal: bestCirc.axis.clone(),
+                  cutCircle: bestCirc,
+                  cylData: bestCirc,
+                  edgeData: bestCirc.pathEdges && bestCirc.pathEdges.length > 0 ? bestCirc.pathEdges[0] : null,
+                  rawHit: { object: bestCirc.mesh, point: hitPlanePt.clone(), faceIndex: 0 },
+                  isCutCircle: true
+                };
               }
             }
           }
@@ -2687,7 +2880,7 @@ export class MeasurementTool {
    * Main selection dispatcher
    */
   processSelection(snap) {
-    // If a measurement was already complete, automatically commit it to persistent cotas so it stays visible!
+    // If a measurement was already complete, automatically commit it to persistent dimensions so it stays visible!
     if (this.secondSelection || (this.mode !== 'radius' && this.currentMeasurement && !this.firstSelection) || (this.mode === 'radius' && this.currentMeasurement && this.secondSelection)) {
       this.commitCurrentMeasurement();
     }
@@ -2706,7 +2899,7 @@ export class MeasurementTool {
   }
 
   /**
-   * Process Straight Line / Edge selection (aristas CAD rectas)
+   * Process Straight Line / Edge selection (straight CAD edges)
    */
   processLinesSelection(snap) {
     let edgeData = snap.edgeData || null;
@@ -2715,7 +2908,7 @@ export class MeasurementTool {
     }
 
     if (!edgeData) {
-      this.statusPrompt = 'No se detectó una arista recta cerca del cursor. Haz clic sobre una arista o borde del modelo.';
+      this.statusPrompt = 'No straight edge detected near the cursor. Click on a model edge or boundary.';
       this.emitUpdate();
       return;
     }
@@ -2736,7 +2929,7 @@ export class MeasurementTool {
         firstEdge.p1.distanceTo(edgeData.p1) < 0.1 &&
         firstEdge.p2.distanceTo(edgeData.p2) < 0.1
       ) {
-        console.log('[CAD Measure] Clic en la misma arista que Arista 1. Ignorado.');
+        this.log('Clicked on the same edge as Edge 1. Ignored.');
         return;
       }
 
@@ -2770,14 +2963,14 @@ export class MeasurementTool {
         this.renderPlaneHighlight(snap.point, snap.normal, COLOR_ITEM1, '1');
       }
 
-      this.statusPrompt = `Cara 1 fijada en (${snap.point.x.toFixed(1)}, ${snap.point.y.toFixed(1)}, ${snap.point.z.toFixed(1)}). Ahora haz clic en la segunda cara plana...`;
-      console.log('[CAD Measure] Cara 1 locked with exact CAD face geometry:', !!faceData);
+      this.statusPrompt = `Face 1 locked at (${snap.point.x.toFixed(1)}, ${snap.point.y.toFixed(1)}, ${snap.point.z.toFixed(1)}). Now click on the second planar face...`;
+      this.log('Face 1 locked with exact CAD face geometry:', !!faceData);
       this.emitUpdate();
     } else {
       // Step 2: Select Face 2
       const dist = this.firstSelection.point.distanceTo(snap.point);
       if (dist < 0.1) {
-        console.log('[CAD Measure] Clic en el mismo punto que Cara 1 (< 0.1mm). Ignorado.');
+        this.log('Clicked on the same point as Face 1 (< 0.1mm). Ignored.');
         return;
       }
 
@@ -2798,7 +2991,7 @@ export class MeasurementTool {
         this.renderPlaneHighlight(snap.point, snap.normal, COLOR_ITEM2, '2');
       }
 
-      console.log('[CAD Measure] Cara 2 locked with exact CAD face geometry:', !!faceData);
+      this.log('Face 2 locked with exact CAD face geometry:', !!faceData);
       this.computePlanesMeasurement(this.firstSelection, this.secondSelection);
     }
   }
@@ -2839,7 +3032,7 @@ export class MeasurementTool {
             )
           )
         ) {
-          console.log('[CAD Measure] Clic en el mismo cilindro que Cilindro 1. Ignorado.');
+          this.log('Clicked on the same cylinder as Cylinder 1. Ignored.');
           return;
         }
 
@@ -2857,11 +3050,11 @@ export class MeasurementTool {
 
       if (this.arcPoints.length === 1) {
         this.renderPointMarker(snap.point, COLOR_ITEM1, 'A');
-        this.statusPrompt = 'Punto 1/3 fijado. Haz clic en el 2º punto del arco o circunferencia...';
+        this.statusPrompt = 'Point 1/3 set. Click on the 2nd point of the arc or circumference...';
         this.emitUpdate();
       } else if (this.arcPoints.length === 2) {
         this.renderPointMarker(snap.point, COLOR_ITEM1, 'B');
-        this.statusPrompt = 'Punto 2/3 fijado. Haz clic en el 3º punto para calcular el radio...';
+        this.statusPrompt = 'Point 2/3 set. Click on the 3rd point to calculate radius...';
         this.emitUpdate();
       } else if (this.arcPoints.length >= 3) {
         const [A, B, C] = this.arcPoints;
@@ -2874,28 +3067,28 @@ export class MeasurementTool {
 
           this.currentMeasurement = {
             type: 'arc_3point',
-            title: 'Círculo por 3 Puntos (Arco)',
+            title: '3-Point Circle (Arc)',
             distance: circleData.diameter,
             unit: 'mm',
             primaryValue: `Ø ${circleData.diameter.toFixed(2)} mm`,
-            secondaryValue: `Radio: ${circleData.radius.toFixed(2)} mm`,
+            secondaryValue: `Radius: ${circleData.radius.toFixed(2)} mm`,
             targetMeshes: [snap.mesh || (snap.rawHit && snap.rawHit.object)].filter(Boolean),
             targetPoints: [A, B, C].filter(Boolean),
             details: [
-              { label: 'Diámetro (Ø)', value: `Ø ${circleData.diameter.toFixed(2)} mm` },
-              { label: 'Radio (R)', value: `${circleData.radius.toFixed(2)} mm` },
-              { label: 'Centro 3D', value: `(${circleData.center.x.toFixed(1)}, ${circleData.center.y.toFixed(1)}, ${circleData.center.z.toFixed(1)})` },
-              { label: 'Normal del Plano', value: `[${circleData.normal.x.toFixed(2)}, ${circleData.normal.y.toFixed(2)}, ${circleData.normal.z.toFixed(2)}]` },
-              { label: 'Punto 1', value: `(${A.x.toFixed(1)}, ${A.y.toFixed(1)}, ${A.z.toFixed(1)})` },
-              { label: 'Punto 2', value: `(${B.x.toFixed(1)}, ${B.y.toFixed(1)}, ${B.z.toFixed(1)})` },
-              { label: 'Punto 3', value: `(${C.x.toFixed(1)}, ${C.y.toFixed(1)}, ${C.z.toFixed(1)})` }
+              { label: 'Diameter (Ø)', value: `Ø ${circleData.diameter.toFixed(2)} mm` },
+              { label: 'Radius (R)', value: `${circleData.radius.toFixed(2)} mm` },
+              { label: '3D Center', value: `(${circleData.center.x.toFixed(1)}, ${circleData.center.y.toFixed(1)}, ${circleData.center.z.toFixed(1)})` },
+              { label: 'Plane Normal', value: `[${circleData.normal.x.toFixed(2)}, ${circleData.normal.y.toFixed(2)}, ${circleData.normal.z.toFixed(2)}]` },
+              { label: 'Point 1', value: `(${A.x.toFixed(1)}, ${A.y.toFixed(1)}, ${A.z.toFixed(1)})` },
+              { label: 'Point 2', value: `(${B.x.toFixed(1)}, ${B.y.toFixed(1)}, ${B.z.toFixed(1)})` },
+              { label: 'Point 3', value: `(${C.x.toFixed(1)}, ${C.y.toFixed(1)}, ${C.z.toFixed(1)})` }
             ]
           };
 
-          this.statusPrompt = `Círculo calculado: Ø ${circleData.diameter.toFixed(2)} mm (R: ${circleData.radius.toFixed(2)} mm). Haz clic para otra medición.`;
+          this.statusPrompt = `Circle computed: Ø ${circleData.diameter.toFixed(2)} mm (R: ${circleData.radius.toFixed(2)} mm). Click again for another measurement.`;
           this.emitUpdate();
         } else {
-          this.statusPrompt = 'Puntos colineales o inválidos. Haz clic de nuevo.';
+          this.statusPrompt = 'Collinear or invalid points. Please click again.';
           this.arcPoints = [];
           this.emitUpdate();
         }
@@ -2931,36 +3124,60 @@ export class MeasurementTool {
     const deltaY = Math.abs(C2.y - C1.y);
     const deltaZ = Math.abs(C2.z - C1.z);
 
+    const r1 = cyl1.radius;
+    const r2 = cyl2.radius;
+    const deltaDia = Math.abs(cyl1.diameter - cyl2.diameter);
+    const axisDist = isParallel ? closest.distance : directDist;
+
+    // Check if one cylinder is nested/concentric inside the other (e.g. pin inside hole)
+    const isNested = isParallel && (axisDist < Math.max(r1, r2));
+    const isConcentric = isParallel && (axisDist < 0.15);
+    const radialClearance = Math.abs(r1 - r2) - axisDist;
+
     // Wall clearance: distance between closest cylinder surfaces
-    const wallClearance = Math.max(0, closest.distance - cyl1.radius - cyl2.radius);
-    const primaryDist = isParallel ? closest.distance : directDist;
+    const wallClearance = isNested ? Math.max(0, radialClearance) : Math.max(0, axisDist - r1 - r2);
+    const primaryDist = isNested ? (isConcentric ? Math.max(0, radialClearance) : axisDist) : (isParallel ? closest.distance : directDist);
+
+    const fitType = isNested
+      ? (r1 < r2 ? 'Body 1 (Inner Shaft/Pin) in Body 2 (Outer Bore/Hole)' : 'Body 2 (Inner Shaft/Pin) in Body 1 (Outer Bore/Hole)')
+      : 'Separate Cylinders (Side by side)';
 
     const measurement = {
-      type: 'cylinders_distance',
-      title: 'Distancia entre Cilindros / Orificios',
+      type: isConcentric ? 'cylinders_concentric' : (isNested ? 'cylinders_nested' : 'cylinders_distance'),
+      title: isConcentric ? 'Concentric Cylindrical Fit (Coincident Axes)' : (isNested ? 'Cylindrical Fit with Eccentricity' : 'Distance between Cylinders / Bores'),
       distance: primaryDist,
       unit: 'mm',
-      primaryValue: `${primaryDist.toFixed(2)} mm (Centros)`,
-      secondaryValue: `Pared mín.: ${wallClearance.toFixed(2)} mm | Ejes ${isParallel ? 'Paralelos (0.0°)' : `${closest.angleDeg.toFixed(1)}°`}`,
+      primaryValue: isNested
+        ? (isConcentric ? `Radial clearance: ${radialClearance.toFixed(2)} mm (ΔØ ${deltaDia.toFixed(2)} mm)` : `Min clearance: ${Math.max(0, radialClearance).toFixed(2)} mm (Axes: ${axisDist.toFixed(2)} mm)`)
+        : `${primaryDist.toFixed(2)} mm (Centers)`,
+      secondaryValue: isNested
+        ? `Ø1: ${cyl1.diameter.toFixed(2)} mm | Ø2: ${cyl2.diameter.toFixed(2)} mm | ${isConcentric ? 'Concentric axes (0.00 mm)' : `Eccentricity: ${axisDist.toFixed(2)} mm`}`
+        : `Min wall: ${wallClearance.toFixed(2)} mm | Axes ${isParallel ? 'Parallel (0.0°)' : `${closest.angleDeg.toFixed(1)}°`}`,
       targetMeshes: [cyl1.mesh, cyl2.mesh].filter(Boolean),
       targetPoints: [C1, C2].filter(Boolean),
+      targetCylinders: [cyl1, cyl2],
+      cyl1,
+      cyl2,
       details: [
-        { label: 'Distancia entre Centros 3D', value: `${directDist.toFixed(2)} mm` },
-        { label: 'Distancia Perpendicular entre Ejes', value: `${closest.distance.toFixed(2)} mm` },
-        { label: 'Espesor Mínimo de Pared (Gap)', value: `${wallClearance.toFixed(2)} mm` },
-        { label: 'Relación de Ejes', value: isParallel ? 'Paralelos (0.0°)' : `Ángulo: ${closest.angleDeg.toFixed(1)}°` },
-        { label: cyl1.label || 'Cilindro 1', value: `Ø ${cyl1.diameter.toFixed(2)} mm (R: ${cyl1.radius.toFixed(2)} mm)` },
-        { label: cyl2.label || 'Cilindro 2', value: `Ø ${cyl2.diameter.toFixed(2)} mm (R: ${cyl2.radius.toFixed(2)} mm)` },
-        { label: 'Componente ΔX', value: `${deltaX.toFixed(2)} mm` },
-        { label: 'Componente ΔY', value: `${deltaY.toFixed(2)} mm` },
-        { label: 'Componente ΔZ', value: `${deltaZ.toFixed(2)} mm` },
-        { label: 'Centro 1', value: formatVec3(C1) },
-        { label: 'Centro 2', value: formatVec3(C2) }
+        { label: 'Relationship / Fit', value: isConcentric ? 'Concentric (Coincident axes 0.0°)' : (isNested ? 'Fit with Eccentricity' : (isParallel ? 'Parallel' : `Angle: ${closest.angleDeg.toFixed(1)}°`)) },
+        { label: 'Radial Clearance / Play', value: isNested ? `${Math.max(0, radialClearance).toFixed(2)} mm (per side)` : `${wallClearance.toFixed(2)} mm (between walls)` },
+        { label: 'Diameter Difference (ΔØ)', value: `Ø ${deltaDia.toFixed(2)} mm` },
+        { label: 'Axis Distance (Eccentricity)', value: `${axisDist.toFixed(2)} mm` },
+        { label: 'Fit Type', value: fitType },
+        { label: cyl1.label || 'Cylinder 1', value: `Ø ${cyl1.diameter.toFixed(2)} mm (R: ${cyl1.radius.toFixed(2)} mm)` },
+        { label: cyl2.label || 'Cylinder 2', value: `Ø ${cyl2.diameter.toFixed(2)} mm (R: ${cyl2.radius.toFixed(2)} mm)` },
+        { label: 'ΔX Component', value: `${deltaX.toFixed(2)} mm` },
+        { label: 'ΔY Component', value: `${deltaY.toFixed(2)} mm` },
+        { label: 'ΔZ Component', value: `${deltaZ.toFixed(2)} mm` },
+        { label: 'Center 1', value: formatVec3(C1) },
+        { label: 'Center 2', value: formatVec3(C2) }
       ]
     };
 
     this.currentMeasurement = measurement;
-    this.statusPrompt = `Distancia entre centros: ${primaryDist.toFixed(2)} mm. Haz clic de nuevo para otra medición.`;
+    this.statusPrompt = isNested
+      ? `Cylindrical fit detected: Radial clearance ${radialClearance.toFixed(2)} mm (ΔØ ${deltaDia.toFixed(2)} mm). Click again for another measurement.`
+      : `Center-to-center distance: ${primaryDist.toFixed(2)} mm. Click again for another measurement.`;
     this.renderCylinderDimensionVisual(cyl1, cyl2, closest, C1, C2);
     this.emitUpdate();
   }
@@ -2972,7 +3189,7 @@ export class MeasurementTool {
    * - Cylinders / Holes / Circular Rims
    * - Straight Lines / Edges (CAD crease boundaries, cut edges)
    * - Planar Faces
-   * Supports all 10 pairwise combinations with CAD cotas and full dimension details.
+   * Supports all 10 pairwise combinations with CAD dimensions and full measurement details.
    */
   processSmartSelection(snap) {
     let selectedItem = null;
@@ -3059,7 +3276,7 @@ export class MeasurementTool {
 
       if (selectedItem.kind === 'vertex') {
         this.renderPointMarker(snap.point, COLOR_ITEM1, '1');
-        this.statusPrompt = `Punto 1 fijado en (${snap.point.x.toFixed(1)}, ${snap.point.y.toFixed(1)}, ${snap.point.z.toFixed(1)}). Ahora selecciona el segundo elemento (punto, arista, cara o orificio)...`;
+        this.statusPrompt = `Point 1 locked at (${snap.point.x.toFixed(1)}, ${snap.point.y.toFixed(1)}, ${snap.point.z.toFixed(1)}). Now select the second element (point, edge, face, or hole)...`;
       } else if (selectedItem.kind === 'cylinder') {
         this.selectionGroup.add(this.renderCylinderHighlight(selectedItem.cylData, COLOR_ITEM1, false, '1'));
         this.computeSingleCylinderMeasurement(selectedItem.cylData);
@@ -3068,7 +3285,7 @@ export class MeasurementTool {
         this.computeSingleEdgeMeasurement(selectedItem.edgeData);
       } else if (selectedItem.kind === 'face') {
         this.selectionGroup.add(this.renderCADFaceHighlight(selectedItem.faceData, COLOR_ITEM1, false, '1'));
-        this.statusPrompt = 'Cara 1 fijada. Haz clic en la segunda cara, arista, orificio o punto...';
+        this.statusPrompt = 'Face 1 locked. Click on the second face, edge, hole, or point...';
       }
       this.emitUpdate();
       return;
@@ -3105,43 +3322,7 @@ export class MeasurementTool {
       this.selectionGroup.add(this.renderCADFaceHighlight(selectedItem.faceData, COLOR_ITEM2, false, '2'));
     }
 
-    const sel1 = this.firstSelection;
-    const sel2 = this.secondSelection;
-
-    // Dispatch all combinations
-    if (sel1.cylData && sel2.cylData) {
-      this.computeCylindersMeasurement(sel1.cylData, sel2.cylData);
-    } else if (sel1.cylData && sel2.edgeData) {
-      this.computeLineAndCylinderMeasurement(sel2.edgeData, sel1.cylData);
-    } else if (sel1.edgeData && sel2.cylData) {
-      this.computeLineAndCylinderMeasurement(sel1.edgeData, sel2.cylData);
-    } else if (sel1.cylData && sel2.faceData) {
-      this.computePlaneAndCylinderMeasurement(sel2.faceData, sel1.cylData);
-    } else if (sel1.faceData && sel2.cylData) {
-      this.computePlaneAndCylinderMeasurement(sel1.faceData, sel2.cylData);
-    } else if (sel1.cylData && (sel2.type === 'vertex' || sel2.point)) {
-      this.computePointAndCylinderMeasurement(sel2.point, sel1.cylData);
-    } else if ((sel1.type === 'vertex' || sel1.point) && sel2.cylData) {
-      this.computePointAndCylinderMeasurement(sel1.point, sel2.cylData);
-    } else if (sel1.edgeData && sel2.edgeData) {
-      this.computeLinesMeasurement(sel1.edgeData, sel2.edgeData);
-    } else if (sel1.edgeData && sel2.faceData) {
-      this.computeLineAndPlaneMeasurement(sel1.edgeData, sel2.faceData);
-    } else if (sel1.faceData && sel2.edgeData) {
-      this.computeLineAndPlaneMeasurement(sel2.edgeData, sel1.faceData);
-    } else if (sel1.edgeData && (sel2.type === 'vertex' || sel2.point)) {
-      this.computeLineAndPointMeasurement(sel1.edgeData, sel2.point);
-    } else if ((sel1.type === 'vertex' || sel1.point) && sel2.edgeData) {
-      this.computeLineAndPointMeasurement(sel2.edgeData, sel1.point);
-    } else if (sel1.faceData && sel2.faceData) {
-      this.computePlanesMeasurement(sel1, sel2);
-    } else if (sel1.faceData && (sel2.type === 'vertex' || sel2.point)) {
-      this.computePointAndPlaneMeasurement(sel2.point, sel1.faceData);
-    } else if ((sel1.type === 'vertex' || sel1.point) && sel2.faceData) {
-      this.computePointAndPlaneMeasurement(sel1.point, sel2.faceData);
-    } else {
-      this.computeDistanceMeasurement(sel1, sel2);
-    }
+    this.dispatchPairMeasurement(this.firstSelection, this.secondSelection);
   }
 
   /**
@@ -3151,19 +3332,19 @@ export class MeasurementTool {
     if (!this.firstSelection) {
       this.firstSelection = snap;
       this.renderPointMarker(snap.point, COLOR_ITEM1, '1');
-      this.statusPrompt = `Punto 1 fijado en (${snap.point.x.toFixed(1)}, ${snap.point.y.toFixed(1)}, ${snap.point.z.toFixed(1)}). Ahora haz clic en el segundo punto...`;
-      console.log('[CAD Measure] Punto 1 locked at:', snap.point);
+      this.statusPrompt = `Point 1 locked at (${snap.point.x.toFixed(1)}, ${snap.point.y.toFixed(1)}, ${snap.point.z.toFixed(1)}). Now click on the second point...`;
+      this.log('Point 1 locked at:', snap.point);
       this.emitUpdate();
     } else {
       const dist = this.firstSelection.point.distanceTo(snap.point);
       if (dist < 0.1) {
-        console.log('[CAD Measure] Clic en el mismo punto que P1 (< 0.1mm). Ignorado.');
+        this.log('Clicked on the same point as P1 (< 0.1mm). Ignored.');
         return;
       }
 
       this.secondSelection = snap;
       this.renderPointMarker(snap.point, COLOR_ITEM2, '2');
-      console.log('[CAD Measure] Punto 2 locked at:', snap.point, 'Distance:', dist);
+      this.log('Point 2 locked at:', snap.point, 'Distance:', dist);
       this.computeDistanceMeasurement(this.firstSelection, this.secondSelection);
     }
   }
@@ -3202,51 +3383,51 @@ export class MeasurementTool {
       const isCoplanar = perpDist < 0.05;
       measurement = {
         type: 'planes',
-        title: isCoplanar ? 'Caras Coplanares' : 'Distancia entre Planos Paralelos',
+        title: isCoplanar ? 'Coplanar Faces' : 'Distance between Parallel Planes',
         distance: perpDist,
         unit: 'mm',
         primaryValue: isCoplanar ? '0.00 mm (Coplanar)' : `${perpDist.toFixed(2)} mm`,
         secondaryValue: isCoplanar
-          ? `Distancia en plano: ${directDist.toFixed(2)} mm | Paralelo (0.0°)`
-          : `Distancia directa 3D: ${directDist.toFixed(2)} mm | Paralelos (0.0°)`,
+          ? `In-plane distance: ${directDist.toFixed(2)} mm | Parallel (0.0°)`
+          : `Direct 3D distance: ${directDist.toFixed(2)} mm | Parallel (0.0°)`,
         details: [
-          { label: 'Espesor / Distancia Perpendicular', value: `${perpDist.toFixed(2)} mm` },
-          { label: 'Distancia Directa 3D', value: `${directDist.toFixed(2)} mm` },
-          { label: 'Relación Geométrica', value: isCoplanar ? 'Coplanares' : 'Paralelas (0.0°)' },
-          { label: 'Componente ΔX', value: `${deltaX.toFixed(2)} mm` },
-          { label: 'Componente ΔY', value: `${deltaY.toFixed(2)} mm` },
-          { label: 'Componente ΔZ', value: `${deltaZ.toFixed(2)} mm` },
-          { label: 'Normal Cara 1', value: `[${n1.x.toFixed(2)}, ${n1.y.toFixed(2)}, ${n1.z.toFixed(2)}]` },
-          { label: 'Normal Cara 2', value: `[${n2.x.toFixed(2)}, ${n2.y.toFixed(2)}, ${n2.z.toFixed(2)}]` },
-          { label: 'Punto Cara 1', value: formatVec3(P1) },
-          { label: 'Punto Cara 2', value: formatVec3(P2) }
+          { label: 'Thickness / Perpendicular Distance', value: `${perpDist.toFixed(2)} mm` },
+          { label: 'Direct 3D Distance', value: `${directDist.toFixed(2)} mm` },
+          { label: 'Geometric Relationship', value: isCoplanar ? 'Coplanar' : 'Parallel (0.0°)' },
+          { label: 'ΔX Component', value: `${deltaX.toFixed(2)} mm` },
+          { label: 'ΔY Component', value: `${deltaY.toFixed(2)} mm` },
+          { label: 'ΔZ Component', value: `${deltaZ.toFixed(2)} mm` },
+          { label: 'Face 1 Normal', value: `[${n1.x.toFixed(2)}, ${n1.y.toFixed(2)}, ${n1.z.toFixed(2)}]` },
+          { label: 'Face 2 Normal', value: `[${n2.x.toFixed(2)}, ${n2.y.toFixed(2)}, ${n2.z.toFixed(2)}]` },
+          { label: 'Face 1 Point', value: formatVec3(P1) },
+          { label: 'Face 2 Point', value: formatVec3(P2) }
         ]
       };
       this.statusPrompt = isCoplanar
-        ? `Caras coplanares (0.00 mm). Distancia en cara: ${directDist.toFixed(2)} mm. Haz clic para otra medición.`
-        : `Espesor perpendicular: ${perpDist.toFixed(2)} mm. Haz clic de nuevo para otra medición.`;
+        ? `Coplanar faces (0.00 mm). In-plane distance: ${directDist.toFixed(2)} mm. Click again for another measurement.`
+        : `Perpendicular thickness: ${perpDist.toFixed(2)} mm. Click again for another measurement.`;
     } else {
       measurement = {
         type: 'planes_angle',
-        title: 'Ángulo entre Caras',
+        title: 'Angle between Faces',
         distance: directDist,
         unit: '°',
         primaryValue: `${acuteAngleDeg.toFixed(1)}°`,
-        secondaryValue: `Distancia 3D entre puntos: ${directDist.toFixed(2)} mm`,
+        secondaryValue: `3D distance between points: ${directDist.toFixed(2)} mm`,
         details: [
-          { label: 'Ángulo Agudo', value: `${acuteAngleDeg.toFixed(1)}°` },
-          { label: 'Ángulo Suplementario', value: `${(180 - acuteAngleDeg).toFixed(1)}°` },
-          { label: 'Distancia Directa 3D', value: `${directDist.toFixed(2)} mm` },
-          { label: 'Componente ΔX', value: `${deltaX.toFixed(2)} mm` },
-          { label: 'Componente ΔY', value: `${deltaY.toFixed(2)} mm` },
-          { label: 'Componente ΔZ', value: `${deltaZ.toFixed(2)} mm` },
-          { label: 'Normal Cara 1', value: `[${n1.x.toFixed(2)}, ${n1.y.toFixed(2)}, ${n1.z.toFixed(2)}]` },
-          { label: 'Normal Cara 2', value: `[${n2.x.toFixed(2)}, ${n2.y.toFixed(2)}, ${n2.z.toFixed(2)}]` },
-          { label: 'Punto Cara 1', value: formatVec3(P1) },
-          { label: 'Punto Cara 2', value: formatVec3(P2) }
+          { label: 'Acute Angle', value: `${acuteAngleDeg.toFixed(1)}°` },
+          { label: 'Supplementary Angle', value: `${(180 - acuteAngleDeg).toFixed(1)}°` },
+          { label: 'Direct 3D Distance', value: `${directDist.toFixed(2)} mm` },
+          { label: 'ΔX Component', value: `${deltaX.toFixed(2)} mm` },
+          { label: 'ΔY Component', value: `${deltaY.toFixed(2)} mm` },
+          { label: 'ΔZ Component', value: `${deltaZ.toFixed(2)} mm` },
+          { label: 'Face 1 Normal', value: `[${n1.x.toFixed(2)}, ${n1.y.toFixed(2)}, ${n1.z.toFixed(2)}]` },
+          { label: 'Face 2 Normal', value: `[${n2.x.toFixed(2)}, ${n2.y.toFixed(2)}, ${n2.z.toFixed(2)}]` },
+          { label: 'Face 1 Point', value: formatVec3(P1) },
+          { label: 'Face 2 Point', value: formatVec3(P2) }
         ]
       };
-      this.statusPrompt = `Ángulo entre caras: ${acuteAngleDeg.toFixed(1)}°. Haz clic de nuevo para otra medición.`;
+      this.statusPrompt = `Angle between faces: ${acuteAngleDeg.toFixed(1)}°. Click again for another measurement.`;
     }
 
     const targetMeshes = [
@@ -3282,39 +3463,44 @@ export class MeasurementTool {
    */
   computeSingleCylinderMeasurement(cylData) {
     const plane = (this.viewer && this.viewer.sectionActive) ? this.viewer.sectionPlane : null;
-    const centerPoint = this.findVisibleCylinderAnchor(cylData, plane) || cylData.topCenter || cylData.rimCenter || cylData.center || cylData.hitPoint;
+    const centerPoint = findVisibleCylinderAnchor(cylData, plane) || cylData.topCenter || cylData.rimCenter || cylData.center || cylData.hitPoint;
+    const isArc = !!cylData.isArc;
+    const spanText = (isArc && cylData.spanDeg) ? ` | Arc: ${cylData.spanDeg.toFixed(1)}°` : '';
+    const arcBadgeText = `Ø ${cylData.diameter.toFixed(2)} mm (R: ${cylData.radius.toFixed(2)} mm)`;
     this.currentMeasurement = {
       type: 'cylinder_single',
-      title: cylData.label || 'Orificio Cilíndrico',
+      title: cylData.label || (isArc ? 'Cylindrical Arc' : 'Cylindrical Bore'),
       distance: cylData.diameter,
       unit: 'mm',
-      primaryValue: `Ø ${cylData.diameter.toFixed(2)} mm`,
-      secondaryValue: `Radio: ${cylData.radius.toFixed(2)} mm${cylData.depth > 0.05 ? ` | Profundidad: ${cylData.depth.toFixed(2)} mm` : ''}`,
+      primaryValue: arcBadgeText,
+      secondaryValue: `Radius: ${cylData.radius.toFixed(2)} mm${spanText}${cylData.depth > 0.05 ? ` | Depth: ${cylData.depth.toFixed(2)} mm` : ''}`,
       targetMeshes: [cylData.mesh].filter(Boolean),
       targetPoints: centerPoint ? [centerPoint.clone()] : [],
       cylData: cylData,
+      targetCylinders: [cylData],
       details: [
-        { label: 'Diámetro (Ø)', value: `Ø ${cylData.diameter.toFixed(2)} mm` },
-        { label: 'Radio (R)', value: `${cylData.radius.toFixed(2)} mm` },
-        { label: 'Profundidad / Longitud', value: cylData.depth > 0.05 ? `${cylData.depth.toFixed(2)} mm` : '0.00 mm (Plano)' },
-        { label: 'Tipo Geométrico', value: cylData.isCutCircle ? 'Círculo de Sección (Corte)' : (cylData.isHole ? 'Orificio Interior (Bore/Hole)' : 'Cilindro Exterior (Pin/Shaft)') },
-        { label: 'Centro 3D (Borde)', value: formatVec3(centerPoint) },
-        { label: 'Eje 3D', value: `[${cylData.axis.x.toFixed(2)}, ${cylData.axis.y.toFixed(2)}, ${cylData.axis.z.toFixed(2)}]` },
-        { label: 'Facetas interpoladas', value: `${cylData.trianglesCount} triángulos` }
+        { label: 'Diameter (Ø)', value: `Ø ${cylData.diameter.toFixed(2)} mm` },
+        { label: 'Radius (R)', value: `${cylData.radius.toFixed(2)} mm` },
+        ...(isArc && cylData.spanDeg ? [{ label: 'Arc Angle', value: `${cylData.spanDeg.toFixed(1)}°` }] : []),
+        { label: 'Depth / Length', value: cylData.depth > 0.05 ? `${cylData.depth.toFixed(2)} mm` : '0.00 mm (Flat)' },
+        { label: 'Geometric Type', value: cylData.isCutCircle ? 'Section Cut Circle' : (isArc ? 'Cylindrical Arc' : (cylData.isHole ? 'Inner Bore / Hole' : 'Outer Cylinder / Shaft')) },
+        { label: '3D Center (Rim)', value: formatVec3(centerPoint) },
+        { label: '3D Axis', value: `[${cylData.axis.x.toFixed(2)}, ${cylData.axis.y.toFixed(2)}, ${cylData.axis.z.toFixed(2)}]` },
+        { label: 'Interpolated facets', value: `${cylData.trianglesCount} triangles` }
       ]
     };
 
     this.badges = [{
       id: 'measure-main',
       worldPos: centerPoint.clone(),
-      text: `Ø ${cylData.diameter.toFixed(2)} mm`,
+      text: arcBadgeText,
       targetCylinders: [cylData],
       screenX: 0,
       screenY: 0,
       visible: false
     }];
 
-    this.statusPrompt = `${cylData.label} 1 fijado (Ø ${cylData.diameter.toFixed(2)} mm). Haz clic en otro elemento para medir relación...`;
+    this.statusPrompt = `${cylData.label} 1 locked (${arcBadgeText}). Click on another element to measure relationship...`;
     this.emitUpdate();
   }
 
@@ -3330,32 +3516,34 @@ export class MeasurementTool {
     const dir = edgeData.direction;
 
     let orientationText = `Vector [${dir.x.toFixed(2)}, ${dir.y.toFixed(2)}, ${dir.z.toFixed(2)}]`;
-    if (Math.abs(dir.x) > 0.998) orientationText = 'Paralela al Eje X';
-    else if (Math.abs(dir.y) > 0.998) orientationText = 'Paralela al Eje Y';
-    else if (Math.abs(dir.z) > 0.998) orientationText = 'Paralela al Eje Z';
+    if (Math.abs(dir.x) > 0.998) orientationText = 'Parallel to X Axis';
+    else if (Math.abs(dir.y) > 0.998) orientationText = 'Parallel to Y Axis';
+    else if (Math.abs(dir.z) > 0.998) orientationText = 'Parallel to Z Axis';
 
     const isCut = !!edgeData.isCutEdge;
 
     this.currentMeasurement = {
       type: isCut ? 'edge_cut_single' : 'edge_single',
-      title: isCut ? 'Longitud de Arista de Sección / Corte' : 'Longitud de Arista / Línea',
+      title: isCut ? 'Section Cut Edge Length' : 'Edge / Line Length',
       distance: edgeData.length,
       unit: 'mm',
       primaryValue: `${edgeData.length.toFixed(2)} mm`,
       secondaryValue: `ΔX: ${deltaX.toFixed(1)} | ΔY: ${deltaY.toFixed(1)} | ΔZ: ${deltaZ.toFixed(1)} mm`,
       targetMeshes: [edgeData.mesh].filter(Boolean),
       targetPoints: [edgeData.p1, edgeData.p2].filter(Boolean),
+      targetEdges: [edgeData],
+      edgeData: edgeData,
       details: [
-        { label: isCut ? 'Longitud de Arista de Corte' : 'Longitud de Arista', value: `${edgeData.length.toFixed(2)} mm` },
-        { label: 'Tipo de Elemento', value: isCut ? 'Arista de Corte Dinámica (Sección Activa)' : 'Arista CAD' },
-        { label: 'Orientación', value: orientationText },
-        { label: 'Componente ΔX', value: `${deltaX.toFixed(2)} mm` },
-        { label: 'Componente ΔY', value: `${deltaY.toFixed(2)} mm` },
-        { label: 'Componente ΔZ', value: `${deltaZ.toFixed(2)} mm` },
-        { label: 'Punto Inicial (P1)', value: formatVec3(p1) },
-        { label: 'Punto Final (P2)', value: formatVec3(p2) },
-        { label: 'Punto Medio', value: formatVec3(edgeData.midpoint) },
-        { label: 'Vector Director', value: `[${dir.x.toFixed(3)}, ${dir.y.toFixed(3)}, ${dir.z.toFixed(3)}]` }
+        { label: isCut ? 'Section Cut Edge Length' : 'Edge Length', value: `${edgeData.length.toFixed(2)} mm` },
+        { label: 'Element Type', value: isCut ? 'Dynamic Cut Edge (Active Section)' : 'CAD Edge' },
+        { label: 'Orientation', value: orientationText },
+        { label: 'ΔX Component', value: `${deltaX.toFixed(2)} mm` },
+        { label: 'ΔY Component', value: `${deltaY.toFixed(2)} mm` },
+        { label: 'ΔZ Component', value: `${deltaZ.toFixed(2)} mm` },
+        { label: 'Start Point (P1)', value: formatVec3(p1) },
+        { label: 'End Point (P2)', value: formatVec3(p2) },
+        { label: 'Midpoint', value: formatVec3(edgeData.midpoint) },
+        { label: 'Direction Vector', value: `[${dir.x.toFixed(3)}, ${dir.y.toFixed(3)}, ${dir.z.toFixed(3)}]` }
       ]
     };
 
@@ -3363,14 +3551,15 @@ export class MeasurementTool {
       id: 'measure-main',
       worldPos: edgeData.midpoint.clone(),
       text: `${edgeData.length.toFixed(2)} mm`,
+      targetEdges: [edgeData],
       screenX: 0,
       screenY: 0,
       visible: false
     }];
 
     this.statusPrompt = isCut
-      ? `Arista de corte 1 fijada (${edgeData.length.toFixed(2)} mm). Haz clic en otra arista para medir espesor o distancia...`
-      : `Arista 1 fijada (${edgeData.length.toFixed(2)} mm). Haz clic en una segunda arista, cara o punto para medir...`;
+      ? `Cut edge 1 locked (${edgeData.length.toFixed(2)} mm). Click on another edge to measure thickness or distance...`
+      : `Edge 1 locked (${edgeData.length.toFixed(2)} mm). Click on a second edge, face, or point to measure...`;
     this.emitUpdate();
   }
 
@@ -3402,11 +3591,11 @@ export class MeasurementTool {
 
       const segRes = closestPointsBetweenSegments(edge1.p1, edge1.p2, edge2.p1, edge2.p2);
 
-      let title = isCollinear ? 'Aristas Colineales' : 'Distancia entre Aristas Paralelas';
+      let title = isCollinear ? 'Collinear Edges' : 'Distance between Parallel Edges';
       if (bothCut) {
-        title = isCollinear ? 'Aristas de Corte Colineales' : 'Espesor / Distancia entre Aristas de Corte';
+        title = isCollinear ? 'Collinear Cut Edges' : 'Thickness / Distance between Cut Edges';
       } else if (hasCut) {
-        title = isCollinear ? 'Aristas Colineales' : 'Distancia entre Arista y Corte de Sección';
+        title = isCollinear ? 'Collinear Edges' : 'Distance between Edge and Section Cut';
       }
 
       this.currentMeasurement = {
@@ -3414,29 +3603,32 @@ export class MeasurementTool {
         title: title,
         distance: perpDist,
         unit: 'mm',
-        primaryValue: isCollinear ? '0.00 mm (Colineales)' : `${perpDist.toFixed(2)} mm`,
+        primaryValue: isCollinear ? '0.00 mm (Collinear)' : `${perpDist.toFixed(2)} mm`,
         secondaryValue: isCollinear
-          ? `Aristas en la misma línea | Longitudes: ${L1.toFixed(2)} mm y ${L2.toFixed(2)} mm`
-          : `${bothCut ? 'Espesor / separación' : 'Distancia perpendicular'}: ${perpDist.toFixed(2)} mm | Paralelas (0.0°)`,
+          ? `Edges on the same line | Lengths: ${L1.toFixed(2)} mm and ${L2.toFixed(2)} mm`
+          : `${bothCut ? 'Thickness / gap' : 'Perpendicular distance'}: ${perpDist.toFixed(2)} mm | Parallel (0.0°)`,
         targetMeshes: [edge1.mesh, edge2.mesh].filter(Boolean),
         targetPoints: [edge1.midpoint, edge2.midpoint].filter(Boolean),
+        targetEdges: [edge1, edge2],
+        edge1,
+        edge2,
         details: [
-          { label: bothCut ? 'Espesor / Distancia Perpendicular' : 'Distancia Perpendicular', value: `${perpDist.toFixed(2)} mm` },
-          { label: 'Distancia Mínima entre Segmentos', value: `${segRes.dist.toFixed(2)} mm` },
-          { label: 'Relación Geométrica', value: isCollinear ? 'Colineales (Misma línea)' : 'Paralelas (0.0°)' },
-          { label: edge1.isCutEdge ? 'Longitud Arista de Corte 1' : 'Longitud Arista 1', value: `${L1.toFixed(2)} mm` },
-          { label: edge2.isCutEdge ? 'Longitud Arista de Corte 2' : 'Longitud Arista 2', value: `${L2.toFixed(2)} mm` },
-          { label: 'Componente ΔX', value: `${deltaX.toFixed(2)} mm` },
-          { label: 'Componente ΔY', value: `${deltaY.toFixed(2)} mm` },
-          { label: 'Componente ΔZ', value: `${deltaZ.toFixed(2)} mm` },
-          { label: 'Punto Medio Arista 1', value: formatVec3(edge1.midpoint) },
-          { label: 'Punto Medio Arista 2', value: formatVec3(edge2.midpoint) }
+          { label: bothCut ? 'Thickness / Perpendicular Distance' : 'Perpendicular Distance', value: `${perpDist.toFixed(2)} mm` },
+          { label: 'Min Distance between Segments', value: `${segRes.dist.toFixed(2)} mm` },
+          { label: 'Geometric Relationship', value: isCollinear ? 'Collinear (Same line)' : 'Parallel (0.0°)' },
+          { label: edge1.isCutEdge ? 'Cut Edge 1 Length' : 'Edge 1 Length', value: `${L1.toFixed(2)} mm` },
+          { label: edge2.isCutEdge ? 'Cut Edge 2 Length' : 'Edge 2 Length', value: `${L2.toFixed(2)} mm` },
+          { label: 'ΔX Component', value: `${deltaX.toFixed(2)} mm` },
+          { label: 'ΔY Component', value: `${deltaY.toFixed(2)} mm` },
+          { label: 'ΔZ Component', value: `${deltaZ.toFixed(2)} mm` },
+          { label: 'Edge 1 Midpoint', value: formatVec3(edge1.midpoint) },
+          { label: 'Edge 2 Midpoint', value: formatVec3(edge2.midpoint) }
         ]
       };
 
       this.statusPrompt = isCollinear
-        ? `Aristas colineales (0.00 mm). Haz clic para otra medición.`
-        : `${bothCut ? 'Espesor entre cortes' : 'Distancia entre aristas paralelas'}: ${perpDist.toFixed(2)} mm. Haz clic para otra medición.`;
+        ? 'Collinear edges (0.00 mm). Click again for another measurement.'
+        : `${bothCut ? 'Thickness between cuts' : 'Distance between parallel edges'}: ${perpDist.toFixed(2)} mm. Click again for another measurement.`;
 
       this.renderLinesDimensionVisual(edge1, edge2, true, perpDist, segRes.dist, 0);
     } else {
@@ -3448,29 +3640,32 @@ export class MeasurementTool {
 
       this.currentMeasurement = {
         type: 'lines_angle',
-        title: isIntersecting ? 'Ángulo entre Aristas Secantes' : 'Ángulo y Distancia entre Aristas',
+        title: isIntersecting ? 'Angle between Intersecting Edges' : 'Angle and Distance between Edges',
         distance: angleDeg,
         unit: '°',
         primaryValue: `${angleDeg.toFixed(1)}°`,
         secondaryValue: isIntersecting
-          ? `Intersección directa en 3D | Longitudes: ${L1.toFixed(2)} mm y ${L2.toFixed(2)} mm`
-          : `Distancia mínima entre aristas: ${segRes.dist.toFixed(2)} mm`,
+          ? `Direct 3D intersection | Lengths: ${L1.toFixed(2)} mm and ${L2.toFixed(2)} mm`
+          : `Min distance between edges: ${segRes.dist.toFixed(2)} mm`,
         targetMeshes: [edge1.mesh, edge2.mesh].filter(Boolean),
         targetPoints: [edge1.midpoint, edge2.midpoint].filter(Boolean),
+        targetEdges: [edge1, edge2],
+        edge1,
+        edge2,
         details: [
-          { label: 'Ángulo entre Aristas', value: `${angleDeg.toFixed(1)}°` },
-          { label: 'Ángulo Suplementario', value: `${(180 - angleDeg).toFixed(1)}°` },
-          { label: 'Distancia Mínima 3D', value: isIntersecting ? '0.00 mm (Se tocan)' : `${segRes.dist.toFixed(2)} mm` },
-          { label: 'Longitud Arista 1', value: `${L1.toFixed(2)} mm` },
-          { label: 'Longitud Arista 2', value: `${L2.toFixed(2)} mm` },
-          { label: 'Punto más Cercano Arista 1', value: formatVec3(segRes.pt1) },
-          { label: 'Punto más Cercano Arista 2', value: formatVec3(segRes.pt2) }
+          { label: 'Angle between Edges', value: `${angleDeg.toFixed(1)}°` },
+          { label: 'Supplementary Angle', value: `${(180 - angleDeg).toFixed(1)}°` },
+          { label: 'Min 3D Distance', value: isIntersecting ? '0.00 mm (Touching)' : `${segRes.dist.toFixed(2)} mm` },
+          { label: 'Edge 1 Length', value: `${L1.toFixed(2)} mm` },
+          { label: 'Edge 2 Length', value: `${L2.toFixed(2)} mm` },
+          { label: 'Closest Point Edge 1', value: formatVec3(segRes.pt1) },
+          { label: 'Closest Point Edge 2', value: formatVec3(segRes.pt2) }
         ]
       };
 
       this.statusPrompt = isIntersecting
-        ? `Ángulo entre aristas: ${angleDeg.toFixed(1)}°. Haz clic para otra medición.`
-        : `Ángulo: ${angleDeg.toFixed(1)}° (Distancia mín: ${segRes.dist.toFixed(2)} mm). Haz clic para otra medición.`;
+        ? `Angle between edges: ${angleDeg.toFixed(1)}°. Click again for another measurement.`
+        : `Angle: ${angleDeg.toFixed(1)}° (Min distance: ${segRes.dist.toFixed(2)} mm). Click again for another measurement.`;
 
       this.renderLinesDimensionVisual(edge1, edge2, false, 0, segRes.dist, angleDeg);
     }
@@ -3500,22 +3695,26 @@ export class MeasurementTool {
 
       this.currentMeasurement = {
         type: 'line_plane',
-        title: isCoplanar ? 'Arista en la Cara (Coplanar)' : 'Distancia entre Arista y Cara Paralela',
+        title: isCoplanar ? 'Edge on Face (Coplanar)' : 'Distance between Edge and Parallel Face',
         distance: perpDist,
         unit: 'mm',
         primaryValue: isCoplanar ? '0.00 mm (Coplanar)' : `${perpDist.toFixed(2)} mm`,
-        secondaryValue: `Longitud arista: ${edgeData.length.toFixed(2)} mm | Paralela a la cara (0.0°)`,
+        secondaryValue: `Edge length: ${edgeData.length.toFixed(2)} mm | Parallel to face (0.0°)`,
         targetMeshes: [edgeData.mesh, faceData.mesh].filter(Boolean),
         targetPoints: [edgeData.midpoint, P_face].filter(Boolean),
+        targetEdges: [edgeData],
+        targetFaces: [faceData],
+        edgeData,
+        faceData,
         details: [
-          { label: 'Distancia Perpendicular', value: `${perpDist.toFixed(2)} mm` },
-          { label: 'Longitud de Arista', value: `${edgeData.length.toFixed(2)} mm` },
-          { label: 'Relación Geométrica', value: isCoplanar ? 'Arista contenida en el plano' : 'Paralela a la cara' },
-          { label: 'Componente ΔX', value: `${deltaX.toFixed(2)} mm` },
-          { label: 'Componente ΔY', value: `${deltaY.toFixed(2)} mm` },
-          { label: 'Componente ΔZ', value: `${deltaZ.toFixed(2)} mm` },
-          { label: 'Normal de Cara', value: `[${n.x.toFixed(2)}, ${n.y.toFixed(2)}, ${n.z.toFixed(2)}]` },
-          { label: 'Punto Medio Arista', value: formatVec3(edgeData.midpoint) }
+          { label: 'Perpendicular Distance', value: `${perpDist.toFixed(2)} mm` },
+          { label: 'Edge Length', value: `${edgeData.length.toFixed(2)} mm` },
+          { label: 'Geometric Relationship', value: isCoplanar ? 'Edge contained in plane' : 'Parallel to face' },
+          { label: 'ΔX Component', value: `${deltaX.toFixed(2)} mm` },
+          { label: 'ΔY Component', value: `${deltaY.toFixed(2)} mm` },
+          { label: 'ΔZ Component', value: `${deltaZ.toFixed(2)} mm` },
+          { label: 'Face Normal', value: `[${n.x.toFixed(2)}, ${n.y.toFixed(2)}, ${n.z.toFixed(2)}]` },
+          { label: 'Edge Midpoint', value: formatVec3(edgeData.midpoint) }
         ]
       };
 
@@ -3532,31 +3731,37 @@ export class MeasurementTool {
         id: 'measure-main',
         worldPos: edgeData.midpoint.clone().add(projOnPlane).multiplyScalar(0.5),
         text: `⟂ ${perpDist.toFixed(2)} mm`,
+        targetEdges: [edgeData],
+        targetFaces: [faceData],
         screenX: 0,
         screenY: 0,
         visible: false
       }];
 
-      this.statusPrompt = `Distancia perpendicular entre arista y cara: ${perpDist.toFixed(2)} mm. Haz clic para otra medición.`;
+      this.statusPrompt = `Perpendicular distance between edge and face: ${perpDist.toFixed(2)} mm. Click again for another measurement.`;
     } else {
       const angleRad = Math.asin(Math.min(1.0, dot));
       const angleDeg = (angleRad * 180.0) / Math.PI;
 
       this.currentMeasurement = {
         type: 'line_plane_angle',
-        title: 'Ángulo entre Arista y Cara',
+        title: 'Angle between Edge and Face',
         distance: angleDeg,
         unit: '°',
         primaryValue: `${angleDeg.toFixed(1)}°`,
-        secondaryValue: `Longitud arista: ${edgeData.length.toFixed(2)} mm`,
+        secondaryValue: `Edge length: ${edgeData.length.toFixed(2)} mm`,
         targetMeshes: [edgeData.mesh, faceData.mesh].filter(Boolean),
         targetPoints: [edgeData.midpoint, P_face].filter(Boolean),
+        targetEdges: [edgeData],
+        targetFaces: [faceData],
+        edgeData,
+        faceData,
         details: [
-          { label: 'Ángulo con la Superficie', value: `${angleDeg.toFixed(1)}°` },
-          { label: 'Ángulo con la Normal', value: `${(90 - angleDeg).toFixed(1)}°` },
-          { label: 'Longitud de Arista', value: `${edgeData.length.toFixed(2)} mm` },
-          { label: 'Normal de Cara', value: `[${n.x.toFixed(2)}, ${n.y.toFixed(2)}, ${n.z.toFixed(2)}]` },
-          { label: 'Punto Medio Arista', value: formatVec3(edgeData.midpoint) }
+          { label: 'Angle with Surface', value: `${angleDeg.toFixed(1)}°` },
+          { label: 'Angle with Normal', value: `${(90 - angleDeg).toFixed(1)}°` },
+          { label: 'Edge Length', value: `${edgeData.length.toFixed(2)} mm` },
+          { label: 'Face Normal', value: `[${n.x.toFixed(2)}, ${n.y.toFixed(2)}, ${n.z.toFixed(2)}]` },
+          { label: 'Edge Midpoint', value: formatVec3(edgeData.midpoint) }
         ]
       };
 
@@ -3566,12 +3771,14 @@ export class MeasurementTool {
         id: 'measure-main',
         worldPos: mid.clone(),
         text: `∠ ${angleDeg.toFixed(1)}°`,
+        targetEdges: [edgeData],
+        targetFaces: [faceData],
         screenX: 0,
         screenY: 0,
         visible: false
       }];
 
-      this.statusPrompt = `Ángulo entre arista y cara: ${angleDeg.toFixed(1)}°. Haz clic para otra medición.`;
+      this.statusPrompt = `Angle between edge and face: ${angleDeg.toFixed(1)}°. Click again for another measurement.`;
     }
 
     this.emitUpdate();
@@ -3590,21 +3797,23 @@ export class MeasurementTool {
     const ptMesh = (this.firstSelection?.mesh || this.secondSelection?.mesh);
     this.currentMeasurement = {
       type: 'line_point',
-      title: 'Distancia de Punto a Arista',
+      title: 'Distance from Point to Edge',
       distance: dist,
       unit: 'mm',
       primaryValue: `${dist.toFixed(2)} mm`,
-      secondaryValue: `Longitud arista: ${edgeData.length.toFixed(2)} mm`,
+      secondaryValue: `Edge length: ${edgeData.length.toFixed(2)} mm`,
       targetMeshes: [edgeData.mesh, ptMesh].filter(Boolean),
       targetPoints: [edgeData.midpoint, point].filter(Boolean),
+      targetEdges: [edgeData],
+      edgeData: edgeData,
       details: [
-        { label: 'Distancia Perpendicular', value: `${dist.toFixed(2)} mm` },
-        { label: 'Longitud de Arista', value: `${edgeData.length.toFixed(2)} mm` },
-        { label: 'Componente ΔX', value: `${deltaX.toFixed(2)} mm` },
-        { label: 'Componente ΔY', value: `${deltaY.toFixed(2)} mm` },
-        { label: 'Componente ΔZ', value: `${deltaZ.toFixed(2)} mm` },
-        { label: 'Punto Proyectado en Arista', value: formatVec3(proj) },
-        { label: 'Punto Seleccionado', value: formatVec3(point) }
+        { label: 'Perpendicular Distance', value: `${dist.toFixed(2)} mm` },
+        { label: 'Edge Length', value: `${edgeData.length.toFixed(2)} mm` },
+        { label: 'ΔX Component', value: `${deltaX.toFixed(2)} mm` },
+        { label: 'ΔY Component', value: `${deltaY.toFixed(2)} mm` },
+        { label: 'ΔZ Component', value: `${deltaZ.toFixed(2)} mm` },
+        { label: 'Projected Point on Edge', value: formatVec3(proj) },
+        { label: 'Selected Point', value: formatVec3(point) }
       ]
     };
 
@@ -3620,12 +3829,14 @@ export class MeasurementTool {
       id: 'measure-main',
       worldPos: mid.clone(),
       text: `${dist.toFixed(2)} mm`,
+      targetEdges: [edgeData],
+      targetPoints: [point],
       screenX: 0,
       screenY: 0,
       visible: false
     }];
 
-    this.statusPrompt = `Distancia de punto a arista: ${dist.toFixed(2)} mm. Haz clic para otra medición.`;
+    this.statusPrompt = `Distance from point to edge: ${dist.toFixed(2)} mm. Click again for another measurement.`;
     this.emitUpdate();
   }
 
@@ -3645,19 +3856,23 @@ export class MeasurementTool {
 
     this.currentMeasurement = {
       type: 'line_cylinder',
-      title: isParallel ? 'Distancia entre Arista y Cilindro Paralelo' : 'Distancia y Ángulo entre Arista y Cilindro',
+      title: isParallel ? 'Distance between Edge and Parallel Cylinder' : 'Distance and Angle between Edge and Cylinder',
       distance: axisDist,
       unit: 'mm',
-      primaryValue: `${axisDist.toFixed(2)} mm (al eje)`,
-      secondaryValue: `Distancia a la pared: ${surfDist.toFixed(2)} mm | Ø ${cylData.diameter.toFixed(2)} mm`,
+      primaryValue: `${axisDist.toFixed(2)} mm (to axis)`,
+      secondaryValue: `Distance to wall: ${surfDist.toFixed(2)} mm | Ø ${cylData.diameter.toFixed(2)} mm`,
       targetMeshes: [edgeData.mesh, cylData.mesh].filter(Boolean),
       targetPoints: [edgeData.midpoint, cylData.center || cylData.topCenter].filter(Boolean),
+      targetEdges: [edgeData],
+      targetCylinders: [cylData],
+      edgeData: edgeData,
+      cylData: cylData,
       details: [
-        { label: 'Distancia al Eje Cilíndrico', value: `${axisDist.toFixed(2)} mm` },
-        { label: 'Distancia a la Superficie / Pared', value: `${surfDist.toFixed(2)} mm` },
-        { label: 'Diámetro Cilindro', value: `Ø ${cylData.diameter.toFixed(2)} mm` },
-        { label: 'Longitud de Arista', value: `${edgeData.length.toFixed(2)} mm` },
-        { label: 'Relación de Ejes', value: isParallel ? 'Paralelos (0.0°)' : `${((Math.acos(Math.min(1.0, dot)) * 180) / Math.PI).toFixed(1)}°` }
+        { label: 'Distance to Cylinder Axis', value: `${axisDist.toFixed(2)} mm` },
+        { label: 'Distance to Surface / Wall', value: `${surfDist.toFixed(2)} mm` },
+        { label: 'Cylinder Diameter', value: `Ø ${cylData.diameter.toFixed(2)} mm` },
+        { label: 'Edge Length', value: `${edgeData.length.toFixed(2)} mm` },
+        { label: 'Axis Relationship', value: isParallel ? 'Parallel (0.0°)' : `${((Math.acos(Math.min(1.0, dot)) * 180) / Math.PI).toFixed(1)}°` }
       ]
     };
 
@@ -3674,12 +3889,14 @@ export class MeasurementTool {
       id: 'measure-main',
       worldPos: mid.clone(),
       text: `${axisDist.toFixed(2)} mm`,
+      targetEdges: [edgeData],
+      targetCylinders: [cylData],
       screenX: 0,
       screenY: 0,
       visible: false
     }];
 
-    this.statusPrompt = `Distancia entre arista y cilindro: ${axisDist.toFixed(2)} mm. Haz clic para otra medición.`;
+    this.statusPrompt = `Distance between edge and cylinder: ${axisDist.toFixed(2)} mm. Click again for another measurement.`;
     this.emitUpdate();
   }
 
@@ -3704,23 +3921,25 @@ export class MeasurementTool {
     const ptMesh = (this.firstSelection?.mesh || this.secondSelection?.mesh);
     this.currentMeasurement = {
       type: 'point_plane',
-      title: isCoplanar ? 'Punto en el Plano (Coplanar)' : 'Distancia de Punto a Plano',
+      title: isCoplanar ? 'Point on Plane (Coplanar)' : 'Distance from Point to Plane',
       distance: perpDist,
       unit: 'mm',
       primaryValue: isCoplanar ? '0.00 mm (Coplanar)' : `${perpDist.toFixed(2)} mm`,
-      secondaryValue: isCoplanar ? 'El punto está sobre la cara' : `Directa a centro: ${directDist.toFixed(2)} mm`,
+      secondaryValue: isCoplanar ? 'Point is on face' : `Direct to center: ${directDist.toFixed(2)} mm`,
       targetMeshes: [faceData.mesh, ptMesh].filter(Boolean),
       targetPoints: [point, P_face].filter(Boolean),
+      targetFaces: [faceData],
+      faceData: faceData,
       details: [
-        { label: 'Distancia Perpendicular', value: `${perpDist.toFixed(2)} mm` },
-        { label: 'Distancia Directa al Centro', value: `${directDist.toFixed(2)} mm` },
-        { label: 'Relación Geométrica', value: isCoplanar ? 'Punto contenido en el plano' : 'Punto fuera del plano' },
-        { label: 'Componente ΔX', value: `${deltaX.toFixed(2)} mm` },
-        { label: 'Componente ΔY', value: `${deltaY.toFixed(2)} mm` },
-        { label: 'Componente ΔZ', value: `${deltaZ.toFixed(2)} mm` },
-        { label: 'Punto Seleccionado', value: formatVec3(point) },
-        { label: 'Punto Proyectado en Plano', value: formatVec3(projOnPlane) },
-        { label: 'Normal de Cara', value: `[${n.x.toFixed(2)}, ${n.y.toFixed(2)}, ${n.z.toFixed(2)}]` }
+        { label: 'Perpendicular Distance', value: `${perpDist.toFixed(2)} mm` },
+        { label: 'Direct Distance to Center', value: `${directDist.toFixed(2)} mm` },
+        { label: 'Geometric Relationship', value: isCoplanar ? 'Point contained in plane' : 'Point outside plane' },
+        { label: 'ΔX Component', value: `${deltaX.toFixed(2)} mm` },
+        { label: 'ΔY Component', value: `${deltaY.toFixed(2)} mm` },
+        { label: 'ΔZ Component', value: `${deltaZ.toFixed(2)} mm` },
+        { label: 'Selected Point', value: formatVec3(point) },
+        { label: 'Projected Point on Plane', value: formatVec3(projOnPlane) },
+        { label: 'Face Normal', value: `[${n.x.toFixed(2)}, ${n.y.toFixed(2)}, ${n.z.toFixed(2)}]` }
       ]
     };
 
@@ -3744,14 +3963,16 @@ export class MeasurementTool {
       id: 'measure-main',
       worldPos: mid,
       text: isCoplanar ? '0.00 mm (Coplanar)' : `⟂ ${perpDist.toFixed(2)} mm`,
+      targetFaces: [faceData],
+      targetPoints: [point],
       screenX: 0,
       screenY: 0,
       visible: false
     }];
 
     this.statusPrompt = isCoplanar
-      ? 'El punto está en el plano. Haz clic para otra medición.'
-      : `Distancia perpendicular al plano: ${perpDist.toFixed(2)} mm. Haz clic para otra medición.`;
+      ? 'Point is on the plane. Click again for another measurement.'
+      : `Perpendicular distance to plane: ${perpDist.toFixed(2)} mm. Click again for another measurement.`;
     this.emitUpdate();
   }
 
@@ -3776,25 +3997,27 @@ export class MeasurementTool {
     const ptMesh = (this.firstSelection?.mesh || this.secondSelection?.mesh);
     this.currentMeasurement = {
       type: 'point_cylinder',
-      title: 'Distancia de Punto a Cilindro / Orificio',
+      title: 'Distance from Point to Cylinder / Bore',
       distance: axisDist,
       unit: 'mm',
-      primaryValue: `${axisDist.toFixed(2)} mm (al eje)`,
-      secondaryValue: `A la pared: ${surfDist.toFixed(2)} mm (${isInside ? 'Interior' : 'Exterior'}) | Ø ${cylData.diameter.toFixed(2)} mm`,
+      primaryValue: `${axisDist.toFixed(2)} mm (to axis)`,
+      secondaryValue: `To wall: ${surfDist.toFixed(2)} mm (${isInside ? 'Inside' : 'Outside'}) | Ø ${cylData.diameter.toFixed(2)} mm`,
       targetMeshes: [cylData.mesh, ptMesh].filter(Boolean),
       targetPoints: [point, cylData.center || cylData.topCenter].filter(Boolean),
+      targetCylinders: [cylData],
+      cylData: cylData,
       details: [
-        { label: 'Distancia Perpendicular al Eje', value: `${axisDist.toFixed(2)} mm` },
-        { label: 'Distancia a la Superficie / Pared', value: `${surfDist.toFixed(2)} mm` },
-        { label: 'Posición Relativa', value: isInside ? 'Interior del cilindro' : 'Exterior del cilindro' },
-        { label: 'Diámetro Cilindro', value: `Ø ${cylData.diameter.toFixed(2)} mm` },
-        { label: 'Radio Cilindro', value: `${cylData.radius.toFixed(2)} mm` },
-        { label: 'Componente ΔX', value: `${deltaX.toFixed(2)} mm` },
-        { label: 'Componente ΔY', value: `${deltaY.toFixed(2)} mm` },
-        { label: 'Componente ΔZ', value: `${deltaZ.toFixed(2)} mm` },
-        { label: 'Punto Seleccionado', value: formatVec3(point) },
-        { label: 'Punto Proyectado en Eje', value: formatVec3(projOnAxis) },
-        { label: 'Centro 3D Cilindro', value: formatVec3(C) }
+        { label: 'Perpendicular Distance to Axis', value: `${axisDist.toFixed(2)} mm` },
+        { label: 'Distance to Surface / Wall', value: `${surfDist.toFixed(2)} mm` },
+        { label: 'Relative Position', value: isInside ? 'Inside cylinder' : 'Outside cylinder' },
+        { label: 'Cylinder Diameter', value: `Ø ${cylData.diameter.toFixed(2)} mm` },
+        { label: 'Cylinder Radius', value: `${cylData.radius.toFixed(2)} mm` },
+        { label: 'ΔX Component', value: `${deltaX.toFixed(2)} mm` },
+        { label: 'ΔY Component', value: `${deltaY.toFixed(2)} mm` },
+        { label: 'ΔZ Component', value: `${deltaZ.toFixed(2)} mm` },
+        { label: 'Selected Point', value: formatVec3(point) },
+        { label: 'Projected Point on Axis', value: formatVec3(projOnAxis) },
+        { label: '3D Cylinder Center', value: formatVec3(C) }
       ]
     };
 
@@ -3818,12 +4041,14 @@ export class MeasurementTool {
       id: 'measure-main',
       worldPos: mid,
       text: `${axisDist.toFixed(2)} mm`,
+      targetCylinders: [cylData],
+      targetPoints: [point],
       screenX: 0,
       screenY: 0,
       visible: false
     }];
 
-    this.statusPrompt = `Distancia de punto a eje: ${axisDist.toFixed(2)} mm (pared: ${surfDist.toFixed(2)} mm). Haz clic para otra medición.`;
+    this.statusPrompt = `Point to axis distance: ${axisDist.toFixed(2)} mm (wall: ${surfDist.toFixed(2)} mm). Click again for another measurement.`;
     this.emitUpdate();
   }
 
@@ -3847,22 +4072,26 @@ export class MeasurementTool {
 
       this.currentMeasurement = {
         type: 'plane_cylinder_distance',
-        title: 'Distancia entre Eje Cilíndrico y Cara Paralela',
+        title: 'Distance between Cylinder Axis and Parallel Face',
         distance: axisDist,
         unit: 'mm',
-        primaryValue: `${axisDist.toFixed(2)} mm (al eje)`,
-        secondaryValue: `Pared a cara: ${wallDist.toFixed(2)} mm | Ø ${cylData.diameter.toFixed(2)} mm | Eje paralelo (0.0°)`,
+        primaryValue: `${axisDist.toFixed(2)} mm (to axis)`,
+        secondaryValue: `Wall to face: ${wallDist.toFixed(2)} mm | Ø ${cylData.diameter.toFixed(2)} mm | Parallel axis (0.0°)`,
         targetMeshes: [faceData.mesh, cylData.mesh].filter(Boolean),
         targetPoints: [P_face, cylData.center || cylData.topCenter].filter(Boolean),
+        targetFaces: [faceData],
+        targetCylinders: [cylData],
+        faceData: faceData,
+        cylData: cylData,
         details: [
-          { label: 'Distancia Eje a Cara', value: `${axisDist.toFixed(2)} mm` },
-          { label: 'Espesor Mínimo (Pared a Cara)', value: `${wallDist.toFixed(2)} mm` },
-          { label: 'Diámetro Cilindro', value: `Ø ${cylData.diameter.toFixed(2)} mm` },
-          { label: 'Radio Cilindro', value: `${cylData.radius.toFixed(2)} mm` },
-          { label: 'Relación Geométrica', value: 'Eje cilíndrico paralelo a la cara (0.0°)' },
-          { label: 'Normal de Cara', value: `[${n.x.toFixed(2)}, ${n.y.toFixed(2)}, ${n.z.toFixed(2)}]` },
-          { label: 'Eje Cilíndrico', value: `[${a.x.toFixed(2)}, ${a.y.toFixed(2)}, ${a.z.toFixed(2)}]` },
-          { label: 'Centro Cilindro', value: formatVec3(cylData.center) }
+          { label: 'Axis to Face Distance', value: `${axisDist.toFixed(2)} mm` },
+          { label: 'Min Thickness (Wall to Face)', value: `${wallDist.toFixed(2)} mm` },
+          { label: 'Cylinder Diameter', value: `Ø ${cylData.diameter.toFixed(2)} mm` },
+          { label: 'Cylinder Radius', value: `${cylData.radius.toFixed(2)} mm` },
+          { label: 'Geometric Relationship', value: 'Cylinder axis parallel to face (0.0°)' },
+          { label: 'Face Normal', value: `[${n.x.toFixed(2)}, ${n.y.toFixed(2)}, ${n.z.toFixed(2)}]` },
+          { label: 'Cylinder Axis', value: `[${a.x.toFixed(2)}, ${a.y.toFixed(2)}, ${a.z.toFixed(2)}]` },
+          { label: 'Cylinder Center', value: formatVec3(cylData.center) }
         ]
       };
 
@@ -3878,12 +4107,14 @@ export class MeasurementTool {
         id: 'measure-main',
         worldPos: mid,
         text: `⟂ ${axisDist.toFixed(2)} mm`,
+        targetFaces: [faceData],
+        targetCylinders: [cylData],
         screenX: 0,
         screenY: 0,
         visible: false
       }];
 
-      this.statusPrompt = `Distancia eje-cara: ${axisDist.toFixed(2)} mm (pared: ${wallDist.toFixed(2)} mm). Haz clic para otra medición.`;
+      this.statusPrompt = `Axis-face distance: ${axisDist.toFixed(2)} mm (wall: ${wallDist.toFixed(2)} mm). Click again for another measurement.`;
     } else {
       const elevationRad = Math.asin(Math.min(1.0, dot));
       const angleDeg = (elevationRad * 180.0) / Math.PI;
@@ -3891,20 +4122,24 @@ export class MeasurementTool {
 
       this.currentMeasurement = {
         type: 'plane_cylinder_angle',
-        title: isPerp ? 'Cilindro Perpendicular a la Cara (90°)' : 'Ángulo entre Cilindro y Cara',
+        title: isPerp ? 'Cylinder Perpendicular to Face (90°)' : 'Angle between Cylinder and Face',
         distance: angleDeg,
         unit: '°',
         primaryValue: isPerp ? '90.0° (Perpendicular)' : `${angleDeg.toFixed(1)}°`,
-        secondaryValue: `Ø ${cylData.diameter.toFixed(2)} mm | Ángulo con la normal: ${(90 - angleDeg).toFixed(1)}°`,
+        secondaryValue: `Ø ${cylData.diameter.toFixed(2)} mm | Angle with normal: ${(90 - angleDeg).toFixed(1)}°`,
         targetMeshes: [faceData.mesh, cylData.mesh].filter(Boolean),
         targetPoints: [P_face, cylData.center || cylData.topCenter].filter(Boolean),
+        targetFaces: [faceData],
+        targetCylinders: [cylData],
+        faceData: faceData,
+        cylData: cylData,
         details: [
-          { label: 'Ángulo con la Superficie', value: `${angleDeg.toFixed(1)}°` },
-          { label: 'Ángulo con la Normal', value: `${(90 - angleDeg).toFixed(1)}°` },
-          { label: 'Relación Geométrica', value: isPerp ? 'Eje perpendicular a la cara (orificio pasante)' : 'Eje inclinado respecto a la cara' },
-          { label: 'Diámetro Cilindro', value: `Ø ${cylData.diameter.toFixed(2)} mm` },
-          { label: 'Normal de Cara', value: `[${n.x.toFixed(2)}, ${n.y.toFixed(2)}, ${n.z.toFixed(2)}]` },
-          { label: 'Centro Cilindro', value: formatVec3(cylData.center) }
+          { label: 'Angle with Surface', value: `${angleDeg.toFixed(1)}°` },
+          { label: 'Angle with Normal', value: `${(90 - angleDeg).toFixed(1)}°` },
+          { label: 'Geometric Relationship', value: isPerp ? 'Axis perpendicular to face (through hole)' : 'Axis inclined relative to face' },
+          { label: 'Cylinder Diameter', value: `Ø ${cylData.diameter.toFixed(2)} mm` },
+          { label: 'Face Normal', value: `[${n.x.toFixed(2)}, ${n.y.toFixed(2)}, ${n.z.toFixed(2)}]` },
+          { label: 'Cylinder Center', value: formatVec3(cylData.center) }
         ]
       };
 
@@ -3913,12 +4148,14 @@ export class MeasurementTool {
         id: 'measure-main',
         worldPos: cylData.center.clone(),
         text: `∠ ${angleDeg.toFixed(1)}°`,
+        targetFaces: [faceData],
+        targetCylinders: [cylData],
         screenX: 0,
         screenY: 0,
         visible: false
       }];
 
-      this.statusPrompt = `Ángulo cilindro-cara: ${angleDeg.toFixed(1)}°. Haz clic para otra medición.`;
+      this.statusPrompt = `Cylinder-face angle: ${angleDeg.toFixed(1)}°. Click again for another measurement.`;
     }
 
     this.emitUpdate();
@@ -3946,26 +4183,31 @@ export class MeasurementTool {
       }
 
       if (perpDist >= 0.05) {
-        const dimRod = createThickLineMesh(ptA, ptB, 0.5, this.getDimensionColor(), !this.xray, true);
+        const dist = ptA.distanceTo(ptB);
+        const mid = new THREE.Vector3().addVectors(ptA, ptB).multiplyScalar(0.5);
+        const dimRod = createThickLineMesh(ptA, ptB, 1.0, this.getDimensionColor(), !this.xray, true);
+        dimRod.userData.adaptive = {
+          type: 'rod',
+          worldPoint: mid,
+          featureLength: dist,
+          targetPixels: 1.8,
+          maxRatio: 0.025,
+          minWorld: 0.015,
+          maxWorld: 1.2,
+          baseRadius: 1.0
+        };
+        this.updateAdaptiveMesh(dimRod);
         group.add(dimRod);
 
-        const markerGeom = new THREE.SphereGeometry(0.8, 16, 16);
-        const markerMat = new THREE.MeshBasicMaterial({ color: this.getDimensionColor(), depthTest: !this.xray });
-        const mA = new THREE.Mesh(markerGeom, markerMat);
-        mA.position.copy(ptA);
-        mA.userData.isDimensionLine = true;
-        group.add(mA);
+        const dimColor = this.getDimensionColor();
+        group.add(this.createAdaptiveSphere(ptA, dimColor, { featureLength: dist, targetPixels: 3.6, maxRatio: 0.075, minWorld: 0.03, maxWorld: 1.8 }, 3021, true));
+        group.add(this.createAdaptiveSphere(ptB, dimColor, { featureLength: dist, targetPixels: 3.6, maxRatio: 0.075, minWorld: 0.03, maxWorld: 1.8 }, 3021, true));
 
-        const mB = new THREE.Mesh(markerGeom, markerMat);
-        mB.position.copy(ptB);
-        mB.userData.isDimensionLine = true;
-        group.add(mB);
-
-        const mid = new THREE.Vector3().addVectors(ptA, ptB).multiplyScalar(0.5);
         this.badges = [{
           id: 'measure-main',
           worldPos: mid.clone(),
           text: `⟂ ${perpDist.toFixed(2)} mm`,
+          targetEdges: [edge1, edge2],
           screenX: 0,
           screenY: 0,
           visible: false
@@ -3974,7 +4216,8 @@ export class MeasurementTool {
         this.badges = [{
           id: 'measure-main',
           worldPos: edge1.midpoint.clone(),
-          text: `Colineales (0.00 mm)`,
+          text: `Collinear (0.00 mm)`,
+          targetEdges: [edge1, edge2],
           screenX: 0,
           screenY: 0,
           visible: false
@@ -3983,20 +4226,24 @@ export class MeasurementTool {
     } else {
       const res = closestPointsBetweenSegments(edge1.p1, edge1.p2, edge2.p1, edge2.p2);
       if (res.dist > 0.05) {
-        const dimRod = createThickLineMesh(res.pt1, res.pt2, 0.5, this.getDimensionColor(), !this.xray, true);
+        const mid = new THREE.Vector3().addVectors(res.pt1, res.pt2).multiplyScalar(0.5);
+        const dimColor = this.getDimensionColor();
+        const dimRod = createThickLineMesh(res.pt1, res.pt2, 1.0, dimColor, !this.xray, true);
+        dimRod.userData.adaptive = {
+          type: 'rod',
+          worldPoint: mid,
+          featureLength: res.dist,
+          targetPixels: 1.8,
+          maxRatio: 0.025,
+          minWorld: 0.015,
+          maxWorld: 1.2,
+          baseRadius: 1.0
+        };
+        this.updateAdaptiveMesh(dimRod);
         group.add(dimRod);
 
-        const markerGeom = new THREE.SphereGeometry(0.8, 16, 16);
-        const markerMat = new THREE.MeshBasicMaterial({ color: this.getDimensionColor(), depthTest: !this.xray });
-        const mA = new THREE.Mesh(markerGeom, markerMat);
-        mA.position.copy(res.pt1);
-        mA.userData.isDimensionLine = true;
-        group.add(mA);
-
-        const mB = new THREE.Mesh(markerGeom, markerMat);
-        mB.position.copy(res.pt2);
-        mB.userData.isDimensionLine = true;
-        group.add(mB);
+        group.add(this.createAdaptiveSphere(res.pt1, dimColor, { featureLength: res.dist, targetPixels: 3.6, maxRatio: 0.075, minWorld: 0.03, maxWorld: 1.8 }, 3021, true));
+        group.add(this.createAdaptiveSphere(res.pt2, dimColor, { featureLength: res.dist, targetPixels: 3.6, maxRatio: 0.075, minWorld: 0.03, maxWorld: 1.8 }, 3021, true));
       }
 
       const mid = new THREE.Vector3().addVectors(res.pt1, res.pt2).multiplyScalar(0.5);
@@ -4004,6 +4251,7 @@ export class MeasurementTool {
         id: 'measure-main',
         worldPos: mid.clone(),
         text: `∠ ${angleDeg.toFixed(1)}°${res.dist > 0.1 ? ` | ${res.dist.toFixed(2)} mm` : ''}`,
+        targetEdges: [edge1, edge2],
         screenX: 0,
         screenY: 0,
         visible: false
@@ -4032,7 +4280,7 @@ export class MeasurementTool {
 
     const measurement = {
       type: 'distance',
-      title: 'Distancia 3D (Punto a Punto)',
+      title: '3D Distance (Point to Point)',
       distance: directDistance,
       deltaX, deltaY, deltaZ,
       unit: 'mm',
@@ -4041,17 +4289,17 @@ export class MeasurementTool {
       targetMeshes,
       targetPoints,
       details: [
-        { label: 'Distancia Total 3D', value: `${directDistance.toFixed(2)} mm` },
-        { label: 'Componente ΔX (Ancho)', value: `${deltaX.toFixed(2)} mm` },
-        { label: 'Componente ΔY (Profundidad)', value: `${deltaY.toFixed(2)} mm` },
-        { label: 'Componente ΔZ (Altura)', value: `${deltaZ.toFixed(2)} mm` },
-        { label: 'Punto 1', value: formatVec3(P1) },
-        { label: 'Punto 2', value: formatVec3(P2) }
+        { label: 'Total 3D Distance', value: `${directDistance.toFixed(2)} mm` },
+        { label: 'ΔX Component (Width)', value: `${deltaX.toFixed(2)} mm` },
+        { label: 'ΔY Component (Depth)', value: `${deltaY.toFixed(2)} mm` },
+        { label: 'ΔZ Component (Height)', value: `${deltaZ.toFixed(2)} mm` },
+        { label: 'Point 1', value: formatVec3(P1) },
+        { label: 'Point 2', value: formatVec3(P2) }
       ]
     };
 
     this.currentMeasurement = measurement;
-    this.statusPrompt = `Medición: ${directDistance.toFixed(2)} mm. Haz clic de nuevo para otra medición.`;
+    this.statusPrompt = `Measurement: ${directDistance.toFixed(2)} mm. Click again for another measurement.`;
     this.renderDimensionLine(P1, P2, `${directDistance.toFixed(2)} mm`);
     this.emitUpdate();
   }
@@ -4099,8 +4347,8 @@ export class MeasurementTool {
       const hoverGroup = this.renderCylinderHighlight(targetCutCircle, hoverColor, true);
       this.hoverGroup.add(hoverGroup);
       this.statusPrompt = !this.firstSelection
-        ? `Círculo de corte detectado (Ø ${targetCutCircle.diameter.toFixed(2)} mm). Clic para fijar como Elemento 1`
-        : `Círculo de corte detectado (Ø ${targetCutCircle.diameter.toFixed(2)} mm). Clic para fijar como Elemento 2`;
+        ? `Section cut circle detected (Ø ${targetCutCircle.diameter.toFixed(2)} mm). Click to lock as Item 1`
+        : `Section cut circle detected (Ø ${targetCutCircle.diameter.toFixed(2)} mm). Click to lock as Item 2`;
       this.emitUpdate();
       return;
     }
@@ -4292,20 +4540,29 @@ export class MeasurementTool {
     return group;
   }
 
-  isFaceVisibleUnderPlane(faceData, plane) {
-    return isFaceVisibleUnderPlane(faceData, plane);
-  }
-
-  isEdgeVisibleUnderPlane(edgeData, plane) {
-    return isEdgeVisibleUnderPlane(edgeData, plane);
-  }
-
-  isCylinderVisibleUnderPlane(cylData, plane) {
-    return isCylinderVisibleUnderPlane(cylData, plane);
-  }
-
-  findVisibleCylinderAnchor(cylData, plane) {
-    return findVisibleCylinderAnchor(cylData, plane);
+  createAdaptiveSphere(pos, colorHex, adaptiveOpts, renderOrder = 3021, isDimensionLine = false, name = '') {
+    const geom = new THREE.SphereGeometry(1.0, 16, 16);
+    const mat = new THREE.MeshBasicMaterial({
+      color: colorHex,
+      depthTest: !this.xray,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -5,
+      polygonOffsetUnits: -5
+    });
+    const mesh = new THREE.Mesh(geom, mat);
+    mesh.position.copy(pos);
+    if (name) mesh.name = name;
+    if (isDimensionLine) mesh.userData.isDimensionLine = true;
+    mesh.renderOrder = renderOrder;
+    mesh.userData.adaptive = {
+      type: 'sphere',
+      worldPoint: pos.clone(),
+      baseRadius: 1.0,
+      ...adaptiveOpts
+    };
+    this.updateAdaptiveMesh(mesh);
+    return mesh;
   }
 
   /**
@@ -4425,7 +4682,7 @@ export class MeasurementTool {
 
     // 1b. Active single cylinder measurement
     if (this.currentMeasurement && this.currentMeasurement.type === 'cylinder_single' && this.currentMeasurement.cylData) {
-      const anchor = this.findVisibleCylinderAnchor(this.currentMeasurement.cylData, plane);
+      const anchor = findVisibleCylinderAnchor(this.currentMeasurement.cylData, plane);
       if (anchor && this.badges && this.badges.length > 0) {
         for (let i = 0; i < this.badges.length; i++) {
           if (this.badges[i].id === 'measure-main') {
@@ -4465,7 +4722,7 @@ export class MeasurementTool {
             }
           }
         } else if (sm.data && sm.data.type === 'cylinder_single' && sm.data.cylData) {
-          const anchor = this.findVisibleCylinderAnchor(sm.data.cylData, plane);
+          const anchor = findVisibleCylinderAnchor(sm.data.cylData, plane);
           if (anchor && sm.badges && sm.badges.length > 0) {
             for (let j = 0; j < sm.badges.length; j++) {
               sm.badges[j].worldPos.copy(anchor);
@@ -4484,6 +4741,7 @@ export class MeasurementTool {
       this.applySectionClipping(this.savedGroup);
     }
     this.updatePlanesDynamicAnchors();
+    this.update();
   }
 
   /**
@@ -4494,7 +4752,6 @@ export class MeasurementTool {
   renderCylinderHighlight(cylData, colorHex, isHover = false, stepNumber = '1') {
     const group = new THREE.Group();
     group.name = isHover ? 'hoverCylinderHighlight' : `cylinderHighlight_${stepNumber}`;
-    const scale = this.getModelScale();
 
     // 1. Semi-transparent cylindrical mesh overlay
     if (cylData.cylinderGeometry) {
@@ -4519,57 +4776,78 @@ export class MeasurementTool {
       let halfW = getAdaptiveRingHalfWidth(cylData.radius, isHover);
       if (!isPrimary) halfW *= 0.75;
       const order = isHover ? 3012 : (isPrimary ? 3018 : 3014);
-      return createThickRingMesh(centerPt, cylData.U, cylData.V, cylData.radius, halfW, colorHex, isHover, order, !this.xray);
+      const startAngle = (cylData.isArc && cylData.startAngle !== undefined) ? cylData.startAngle : 0;
+      const endAngle = (cylData.isArc && cylData.endAngle !== undefined) ? cylData.endAngle : Math.PI * 2;
+      return createThickRingMesh(centerPt, cylData.U, cylData.V, cylData.radius, halfW, colorHex, isHover, order, !this.xray, startAngle, endAngle);
     };
 
     const plane = (this.viewer && this.viewer.sectionActive) ? this.viewer.sectionPlane : null;
-    let topCenter = cylData.topCenter || cylData.rimCenter || cylData.center;
-    if (plane && topCenter && plane.distanceToPoint(topCenter) < -0.005) {
-      const visibleAnchor = this.findVisibleCylinderAnchor(cylData, plane);
-      if (visibleAnchor) topCenter = visibleAnchor;
-    }
+    const topCenter = cylData.topCenter || cylData.rimCenter || cylData.center;
     const bottomCenter = cylData.bottomCenter || cylData.otherRimCenter;
 
     if (topCenter) {
       group.add(createRing(topCenter, true));
     }
 
-    // Second circular ring at opposite rim if cylinder has depth and rim is visible
+    // Second circular ring at opposite rim if cylinder has depth
     if (bottomCenter && cylData.depth > 0.5) {
-      if (!plane || plane.distanceToPoint(bottomCenter) >= -0.005) {
-        group.add(createRing(bottomCenter, false));
+      group.add(createRing(bottomCenter, false));
+    }
+
+    // Transverse section cut ring (only if section plane cuts strictly perpendicular to cylinder axis)
+    if (plane && cylData.axis && (cylData.topCenter || cylData.center) && cylData.depth > 0.5) {
+      const denom = plane.normal.dot(cylData.axis);
+      if (Math.abs(denom) >= 0.98) {
+        const P0 = cylData.center || cylData.topCenter;
+        const t = -(plane.normal.dot(P0) + plane.constant) / denom;
+        const Pcut = P0.clone().addScaledVector(cylData.axis, t);
+        const h0 = P0.dot(cylData.axis);
+        const hCut = Pcut.dot(cylData.axis);
+        const halfDepth = cylData.depth * 0.5;
+        if (Math.abs(hCut - h0) <= halfDepth + 0.05) {
+          group.add(createRing(Pcut, false));
+        }
       }
     }
 
     // 3. Central click pin, crosshairs, and axis line (only for locked selections, not hover)
     if (!isHover) {
-      const center = topCenter;
-      const pinR = Math.max(0.6, Math.min(1.2, cylData.radius * 0.04));
-
-      // Center marker
-      const pinGeom = new THREE.SphereGeometry(pinR, 16, 16);
-      const pinMat = new THREE.MeshBasicMaterial({
-        color: colorHex,
-        depthTest: !this.xray,
-        depthWrite: false,
-        polygonOffset: true,
-        polygonOffsetFactor: -4,
-        polygonOffsetUnits: -4
-      });
-      const pin = new THREE.Mesh(pinGeom, pinMat);
-      pin.position.copy(center);
-      pin.renderOrder = 3020;
-      group.add(pin);
-
-      // Center crosshairs along U and V (subtle visible rods scaled with radius)
       const chRodR = Math.max(0.3, Math.min(0.6, cylData.radius * 0.02));
-      const chLen = cylData.radius * 0.85;
-      const u1 = center.clone().addScaledVector(cylData.U, -chLen);
-      const u2 = center.clone().addScaledVector(cylData.U, chLen);
-      const v1 = center.clone().addScaledVector(cylData.V, -chLen);
-      const v2 = center.clone().addScaledVector(cylData.V, chLen);
-      group.add(createThickLineMesh(u1, u2, chRodR, colorHex, !this.xray));
-      group.add(createThickLineMesh(v1, v2, chRodR, colorHex, !this.xray));
+      // Pin and crosshairs MUST be centered on the cylinder axis, NEVER on the wall!
+      let center = topCenter;
+      if (plane && center && plane.distanceToPoint(center) < -0.005) {
+        if (bottomCenter && plane.distanceToPoint(bottomCenter) >= -0.005) {
+          center = bottomCenter;
+        } else if (cylData.center && plane.distanceToPoint(cylData.center) >= -0.005) {
+          center = cylData.center;
+        } else if (cylData.axis && (cylData.topCenter || cylData.center) && cylData.hitPoint) {
+          const P0 = cylData.center || cylData.topCenter;
+          const projAxis = P0.clone().addScaledVector(cylData.axis, cylData.hitPoint.clone().sub(P0).dot(cylData.axis));
+          if (plane.distanceToPoint(projAxis) >= -0.005) {
+            center = projAxis;
+          }
+        }
+      }
+      if (!center) center = cylData.topCenter || cylData.center || cylData.bottomCenter;
+
+      if (center) {
+        group.add(this.createAdaptiveSphere(center, colorHex, {
+          featureLength: cylData.radius * 2,
+          targetPixels: 3.5,
+          maxRatio: 0.06,
+          minWorld: 0.03,
+          maxWorld: 1.5
+        }, 3020));
+
+        // Center crosshairs along U and V (subtle visible rods scaled with radius)
+        const chLen = cylData.radius * 0.85;
+        const u1 = center.clone().addScaledVector(cylData.U, -chLen);
+        const u2 = center.clone().addScaledVector(cylData.U, chLen);
+        const v1 = center.clone().addScaledVector(cylData.V, -chLen);
+        const v2 = center.clone().addScaledVector(cylData.V, chLen);
+        group.add(createThickLineMesh(u1, u2, chRodR, colorHex, !this.xray));
+        group.add(createThickLineMesh(v1, v2, chRodR, colorHex, !this.xray));
+      }
 
       // Central Axis line (extending through the hole)
       if (cylData.bottomCenter && cylData.topCenter && !cylData.isCutCircle && cylData.depth > 0.5) {
@@ -4598,45 +4876,80 @@ export class MeasurementTool {
     const C1 = C1_in || (cyl1.topCenter || cyl1.center);
     const C2 = C2_in || (cyl2.topCenter || cyl2.center);
     const minR = Math.min(cyl1.radius, cyl2.radius);
+    const maxR = Math.max(cyl1.radius, cyl2.radius);
 
-    // 1. Solid dimension rod connecting centers (proportional to cylinder size)
-    const rodR = Math.max(0.55, Math.min(0.95, minR * 0.035));
-    const dimLine = createThickLineMesh(C1, C2, rodR, this.getDimensionColor(), !this.xray, true);
-    group.add(dimLine);
+    const isParallel = closest && (closest.isParallel || closest.angleDeg < 5.0);
+    const axisDist = isParallel ? closest.distance : C1.distanceTo(C2);
+    const isNested = isParallel && (axisDist < maxR);
+    const isConcentric = isParallel && (axisDist < 0.15);
+    const deltaDia = Math.abs(cyl1.diameter - cyl2.diameter);
+    const radialClearance = Math.abs(cyl1.radius - cyl2.radius) - axisDist;
 
-    // 2. End markers (crisp small CAD terminal dots, proportional to cylinder size)
-    const markerR = Math.max(0.75, Math.min(1.4, minR * 0.045));
-    const markerGeom = new THREE.SphereGeometry(markerR, 16, 16);
-    const markerMat = new THREE.MeshBasicMaterial({
-      color: this.getDimensionColor(),
-      depthTest: !this.xray,
-      depthWrite: false,
-      polygonOffset: true,
-      polygonOffsetFactor: -5,
-      polygonOffsetUnits: -5
-    });
+    let badgePos = new THREE.Vector3().addVectors(C1, C2).multiplyScalar(0.5);
+    let badgeText = `Centros: ${axisDist.toFixed(2)} mm`;
+    const dimColor = this.getDimensionColor();
 
-    const m1 = new THREE.Mesh(markerGeom, markerMat);
-    m1.position.copy(C1);
-    m1.userData.isDimensionLine = true;
-    m1.renderOrder = 3021;
-    group.add(m1);
+    if (isConcentric) {
+      // Connect inner cylinder rim to outer cylinder rim along radial basis vector U
+      const uDir = (cyl1.U || cyl2.U || new THREE.Vector3(1, 0, 0)).clone().normalize();
+      const ptInner = C1.clone().addScaledVector(uDir, minR);
+      const ptOuter = C1.clone().addScaledVector(uDir, maxR);
+      const dist = ptInner.distanceTo(ptOuter);
+      const mid = new THREE.Vector3().addVectors(ptInner, ptOuter).multiplyScalar(0.5);
 
-    const m2 = new THREE.Mesh(markerGeom, markerMat);
-    m2.position.copy(C2);
-    m2.userData.isDimensionLine = true;
-    m2.renderOrder = 3021;
-    group.add(m2);
+      const dimLine = createThickLineMesh(ptInner, ptOuter, 1.0, dimColor, !this.xray, true);
+      dimLine.userData.adaptive = {
+        type: 'rod',
+        worldPoint: mid,
+        featureLength: dist,
+        targetPixels: 1.8,
+        maxRatio: 0.035,
+        minWorld: 0.015,
+        maxWorld: 1.2,
+        baseRadius: 1.0
+      };
+      this.updateAdaptiveMesh(dimLine);
+      group.add(dimLine);
+
+      group.add(this.createAdaptiveSphere(ptInner, dimColor, { featureLength: dist, targetPixels: 3.6, maxRatio: 0.075, minWorld: 0.03, maxWorld: 1.8 }, 3021, true));
+      group.add(this.createAdaptiveSphere(ptOuter, dimColor, { featureLength: dist, targetPixels: 3.6, maxRatio: 0.075, minWorld: 0.03, maxWorld: 1.8 }, 3021, true));
+
+      badgePos = mid;
+      badgeText = `Clearance: ${radialClearance.toFixed(2)} mm (ΔØ ${deltaDia.toFixed(2)} mm)`;
+    } else {
+      const dist = C1.distanceTo(C2);
+      const mid = new THREE.Vector3().addVectors(C1, C2).multiplyScalar(0.5);
+
+      const dimLine = createThickLineMesh(C1, C2, 1.0, dimColor, !this.xray, true);
+      dimLine.userData.adaptive = {
+        type: 'rod',
+        worldPoint: mid,
+        featureLength: dist,
+        targetPixels: 1.8,
+        maxRatio: 0.025,
+        minWorld: 0.015,
+        maxWorld: 1.2,
+        baseRadius: 1.0
+      };
+      this.updateAdaptiveMesh(dimLine);
+      group.add(dimLine);
+
+      group.add(this.createAdaptiveSphere(C1, dimColor, { featureLength: dist, targetPixels: 3.6, maxRatio: 0.075, minWorld: 0.03, maxWorld: 1.8 }, 3021, true));
+      group.add(this.createAdaptiveSphere(C2, dimColor, { featureLength: dist, targetPixels: 3.6, maxRatio: 0.075, minWorld: 0.03, maxWorld: 1.8 }, 3021, true));
+
+      if (isNested) {
+        badgeText = `Clearance: ${Math.max(0, radialClearance).toFixed(2)} mm | Axes: ${axisDist.toFixed(2)} mm`;
+      }
+    }
 
     this.visualsGroup.add(group);
 
-    // 3. Floating 3D Badge at center midpoint
-    const midpoint = new THREE.Vector3().addVectors(C1, C2).multiplyScalar(0.5);
-    const dist = C1.distanceTo(C2);
+    // 3. Floating 3D Badge
     this.badges = [{
       id: 'measure-main',
-      worldPos: midpoint.clone(),
-      text: `Centros: ${dist.toFixed(2)} mm`,
+      worldPos: badgePos.clone(),
+      text: badgeText,
+      targetCylinders: [cyl1, cyl2],
       screenX: 0,
       screenY: 0,
       visible: false
@@ -4706,7 +5019,8 @@ export class MeasurementTool {
   renderCADFaceHighlight(faceData, colorHex, isHover = false, stepNumber = '1') {
     const group = new THREE.Group();
     group.name = isHover ? 'hoverFaceHighlight' : `faceHighlight_${stepNumber}`;
-    const scale = this.getModelScale();
+
+    const { span: faceSpan, minSpan: faceMinSpan } = getFaceDimensions(faceData);
 
     // 1. Glowing Face Mesh overlay (exact CAD face triangles)
     if (faceData.faceGeometry) {
@@ -4728,19 +5042,36 @@ export class MeasurementTool {
     }
 
     // 2. Boundary contour lines (outer perimeter and inner holes)
+    // Adapts dynamically to zoom (target pixels) and strictly caps to face size so borders never look gigantic
     if (faceData.boundarySegments && faceData.boundarySegments.length > 0 && faceData.boundarySegments.length <= 600) {
       const borderGroup = new THREE.Group();
-      const r = isHover ? 0.55 : 0.85;
+      borderGroup.name = 'faceBorderGroup';
       for (let i = 0; i < faceData.boundarySegments.length; i += 2) {
         const p1 = faceData.boundarySegments[i];
         const p2 = faceData.boundarySegments[i + 1];
-        borderGroup.add(createThickLineMesh(p1, p2, r, colorHex, !this.xray, true));
+        const segLen = p1.distanceTo(p2);
+        if (segLen < 1e-4) continue;
+        const mid = new THREE.Vector3().addVectors(p1, p2).multiplyScalar(0.5);
+        const rod = createThickLineMesh(p1, p2, 1.0, colorHex, !this.xray, true);
+        rod.renderOrder = isHover ? 3009 : 3012;
+        rod.userData.adaptive = {
+          type: 'rod',
+          worldPoint: mid,
+          featureLength: Math.min(segLen, faceMinSpan),
+          targetPixels: isHover ? 1.2 : 1.6,
+          maxRatio: 0.025, // At most 2.5% of min feature radius (5% diameter)
+          minWorld: 0.008,
+          maxWorld: 0.8,
+          baseRadius: 1.0
+        };
+        this.updateAdaptiveMesh(rod);
+        borderGroup.add(rod);
       }
       group.add(borderGroup);
     } else if (faceData.boundaryGeometry) {
       const borderMat = new THREE.LineBasicMaterial({
         color: colorHex,
-        linewidth: 2.0,
+        linewidth: 1.5,
         depthTest: !this.xray,
         polygonOffset: true,
         polygonOffsetFactor: -4,
@@ -4756,41 +5087,18 @@ export class MeasurementTool {
       const point = faceData.hitPoint;
       const normal = faceData.normal;
 
-      const pinR = 1.0;
-      const pinGeom = new THREE.SphereGeometry(pinR, 16, 16);
-      const pinMat = new THREE.MeshBasicMaterial({
-        color: colorHex,
-        depthTest: !this.xray,
-        depthWrite: false,
-        polygonOffset: true,
-        polygonOffsetFactor: -5,
-        polygonOffsetUnits: -5
-      });
-      const pin = new THREE.Mesh(pinGeom, pinMat);
-      pin.position.copy(point);
-      pin.renderOrder = 3015;
-      group.add(pin);
+      group.add(this.createAdaptiveSphere(point, colorHex, {
+        featureLength: faceMinSpan,
+        targetPixels: 3.0,
+        maxRatio: 0.08,
+        minWorld: 0.015,
+        maxWorld: 1.2
+      }, 3015));
 
-      // Normal vector arrow
-      const arrowLen = 8.0;
-      const arrowTip = point.clone().addScaledVector(normal, arrowLen);
-      group.add(createThickLineMesh(point, arrowTip, 0.55, colorHex, !this.xray, true));
-
-      const coneGeom = new THREE.ConeGeometry(1.2, 3.2, 16);
-      const coneMat = new THREE.MeshBasicMaterial({
-        color: colorHex,
-        depthTest: !this.xray,
-        depthWrite: false,
-        polygonOffset: true,
-        polygonOffsetFactor: -5,
-        polygonOffsetUnits: -5
-      });
-      const cone = new THREE.Mesh(coneGeom, coneMat);
-      cone.position.copy(arrowTip);
-      const coneQuat = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), normal);
-      cone.quaternion.copy(coneQuat);
-      cone.renderOrder = 3017;
-      group.add(cone);
+      // Adaptive Normal vector arrow: adapts to camera zoom and strictly capped by face size
+      const arrowGroup = createAdaptiveArrowGroup(point, normal, colorHex, faceSpan, faceMinSpan, !this.xray, 3017);
+      this.updateAdaptiveMesh(arrowGroup);
+      group.add(arrowGroup);
     }
 
     return this.applySectionClipping(group);
@@ -4798,48 +5106,53 @@ export class MeasurementTool {
 
   /**
    * Prominent visual CAD straight edge / line highlight:
-   * Thick cylindrical 3D rod along the arista with spherical end caps
+   * Volumetric cylindrical 3D rod along the edge with spherical end caps.
+   * Dynamically adapts to camera distance (zoom) and object size (edge length).
    */
   renderCADEdgeHighlight(edgeData, colorHex, isHover = false, stepNumber = '1') {
     const group = new THREE.Group();
     group.name = isHover ? 'hoverEdgeHighlight' : `edgeHighlight_${stepNumber}`;
 
-    const rodR = isHover ? 0.75 : 1.1;
-    const endSphereR = isHover ? 1.2 : 1.6;
+    const edgeLength = edgeData.length || (edgeData.p1 && edgeData.p2 ? edgeData.p1.distanceTo(edgeData.p2) : 10.0);
+    const mid = edgeData.midpoint ? edgeData.midpoint.clone() : edgeData.p1.clone();
 
     // 1. Solid cylindrical rod along the straight CAD edge
-    const rod = createThickLineMesh(edgeData.p1, edgeData.p2, rodR, colorHex, !this.xray, true);
+    const rod = createThickLineMesh(edgeData.p1, edgeData.p2, 1.0, colorHex, !this.xray, true);
     rod.renderOrder = isHover ? 3010 : 3014;
+    rod.userData.adaptive = {
+      type: 'rod',
+      worldPoint: mid,
+      featureLength: edgeLength,
+      targetPixels: isHover ? 1.4 : 1.8,
+      maxRatio: 0.025, // At most 2.5% of edge length radius (5% diameter)
+      minWorld: 0.015,
+      maxWorld: 1.2,
+      baseRadius: 1.0
+    };
+    this.updateAdaptiveMesh(rod);
     group.add(rod);
 
     // 2. Spherical end markers
-    const sphereGeom = new THREE.SphereGeometry(endSphereR, 16, 16);
-    const sphereMat = new THREE.MeshBasicMaterial({
-      color: colorHex,
-      depthTest: !this.xray,
-      depthWrite: false,
-      polygonOffset: true,
-      polygonOffsetFactor: -5,
-      polygonOffsetUnits: -5
-    });
+    const endOrder = isHover ? 3011 : 3015;
+    const endOpts = {
+      featureLength: edgeLength,
+      targetPixels: isHover ? 2.8 : 3.6,
+      maxRatio: 0.075,
+      minWorld: 0.03,
+      maxWorld: 1.8
+    };
+    group.add(this.createAdaptiveSphere(edgeData.p1, colorHex, endOpts, endOrder));
+    group.add(this.createAdaptiveSphere(edgeData.p2, colorHex, endOpts, endOrder));
 
-    const m1 = new THREE.Mesh(sphereGeom, sphereMat);
-    m1.position.copy(edgeData.p1);
-    m1.renderOrder = isHover ? 3011 : 3015;
-    group.add(m1);
-
-    const m2 = new THREE.Mesh(sphereGeom, sphereMat);
-    m2.position.copy(edgeData.p2);
-    m2.renderOrder = isHover ? 3011 : 3015;
-    group.add(m2);
-
-    // 3. Central selection pin with step badge (if locked selection)
-    if (!isHover && edgeData.midpoint) {
-      const pinGeom = new THREE.SphereGeometry(1.2, 16, 16);
-      const pin = new THREE.Mesh(pinGeom, sphereMat);
-      pin.position.copy(edgeData.midpoint);
-      pin.renderOrder = 3016;
-      group.add(pin);
+    // 3. Central selection pin (only rendered if edge is long enough >= 25mm to avoid overlap/clutter)
+    if (!isHover && edgeData.midpoint && edgeLength >= 25.0) {
+      group.add(this.createAdaptiveSphere(edgeData.midpoint, colorHex, {
+        featureLength: edgeLength,
+        targetPixels: 2.4,
+        maxRatio: 0.035,
+        minWorld: 0.02,
+        maxWorld: 1.0
+      }, 3016));
     }
 
     // Cut edges lie directly on the cutting plane: do not clip them so they stay 100% sharp and visible!
@@ -4899,41 +5212,18 @@ export class MeasurementTool {
     quadMesh.add(edgesLine);
 
     // 3. Central click pin
-    const pinR = 1.0;
-    const pinGeom = new THREE.SphereGeometry(pinR, 16, 16);
-    const pinMat = new THREE.MeshBasicMaterial({
-      color: colorHex,
-      depthTest: !this.xray,
-      depthWrite: false,
-      polygonOffset: true,
-      polygonOffsetFactor: -5,
-      polygonOffsetUnits: -5
-    });
-    const pin = new THREE.Mesh(pinGeom, pinMat);
-    pin.position.copy(point);
-    pin.renderOrder = 3012;
-    group.add(pin);
+    group.add(this.createAdaptiveSphere(point, colorHex, {
+      featureLength: planeSize,
+      targetPixels: 3.2,
+      maxRatio: 0.08,
+      minWorld: 0.02,
+      maxWorld: 1.2
+    }, 3012));
 
-    // 4. Normal vector arrow indicating plane orientation
-    const arrowLen = 8.0;
-    const arrowTip = point.clone().addScaledVector(normal, arrowLen);
-    group.add(createThickLineMesh(point, arrowTip, 0.55, colorHex, !this.xray, true));
-
-    const coneGeom = new THREE.ConeGeometry(1.2, 3.2, 16);
-    const coneMat = new THREE.MeshBasicMaterial({
-      color: colorHex,
-      depthTest: !this.xray,
-      depthWrite: false,
-      polygonOffset: true,
-      polygonOffsetFactor: -5,
-      polygonOffsetUnits: -5
-    });
-    const cone = new THREE.Mesh(coneGeom, coneMat);
-    cone.position.copy(arrowTip);
-    const coneQuat = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), normal);
-    cone.quaternion.copy(coneQuat);
-    cone.renderOrder = 3014;
-    group.add(cone);
+    // 4. Adaptive Normal vector arrow indicating plane orientation
+    const arrowGroup = createAdaptiveArrowGroup(point, normal, colorHex, planeSize, planeSize, !this.xray, 3014);
+    this.updateAdaptiveMesh(arrowGroup);
+    group.add(arrowGroup);
 
     this.selectionGroup.add(this.applySectionClipping(group));
   }
@@ -4947,52 +5237,54 @@ export class MeasurementTool {
   renderPlanesDimensionVisual(P1, n1, P2, n2, isParallel, perpDist, directDist, angleDeg, signedDist, face1 = null, face2 = null) {
     this.visualsGroup.clear();
     const group = new THREE.Group();
-    const scale = this.getModelScale();
     const plane = (this.viewer && this.viewer.sectionActive) ? this.viewer.sectionPlane : null;
+    const dimColor = this.getDimensionColor();
 
     if (isParallel) {
       // Dynamically find visible anchor pair (Q2 on Plane 2, Q1 on Plane 1)
       const { Q2, Q1 } = this.findVisiblePlanesAnchor(P1, n1, P2, signedDist, face1, face2, plane);
 
       if (perpDist >= 0.05) {
+        const mid = new THREE.Vector3().addVectors(Q2, Q1).multiplyScalar(0.5);
         // 1. Solid perpendicular dimension rod
-        const perpLine = createThickLineMesh(Q2, Q1, 0.85, this.getDimensionColor(), !this.xray, true);
+        const perpLine = createThickLineMesh(Q2, Q1, 1.0, dimColor, !this.xray, true);
         perpLine.name = 'dimRod';
+        perpLine.userData.adaptive = {
+          type: 'rod',
+          worldPoint: mid,
+          featureLength: perpDist,
+          targetPixels: 1.8,
+          maxRatio: 0.025,
+          minWorld: 0.015,
+          maxWorld: 1.2,
+          baseRadius: 1.0
+        };
+        this.updateAdaptiveMesh(perpLine);
         group.add(perpLine);
 
         // 2. Dimension end markers at Q2 and Q1
-        const markerR = 1.25;
-        const markerGeom = new THREE.SphereGeometry(markerR, 16, 16);
-        const markerMat = new THREE.MeshBasicMaterial({
-          color: this.getDimensionColor(),
-          depthTest: !this.xray,
-          depthWrite: false,
-          polygonOffset: true,
-          polygonOffsetFactor: -5,
-          polygonOffsetUnits: -5
-        });
-
-        const mP2 = new THREE.Mesh(markerGeom, markerMat);
-        mP2.position.copy(Q2);
-        mP2.name = 'markerQ2';
-        mP2.userData.isDimensionLine = true;
-        mP2.renderOrder = 3021;
-        group.add(mP2);
-
-        const mProj = new THREE.Mesh(markerGeom, markerMat);
-        mProj.position.copy(Q1);
-        mProj.name = 'markerQ1';
-        mProj.userData.isDimensionLine = true;
-        mProj.renderOrder = 3021;
-        group.add(mProj);
+        const markerOpts = { featureLength: perpDist, targetPixels: 3.6, maxRatio: 0.075, minWorld: 0.03, maxWorld: 1.8 };
+        group.add(this.createAdaptiveSphere(Q2, dimColor, markerOpts, 3021, true, 'markerQ2'));
+        group.add(this.createAdaptiveSphere(Q1, dimColor, markerOpts, 3021, true, 'markerQ1'));
 
         // 3. Extension projection reference line on Plane 1 (if P1 is visible and displaced from Q1)
         if (!plane || plane.distanceToPoint(P1) >= -0.005) {
           const extDist = P1.distanceTo(Q1);
           if (extDist > 0.5) {
-            const extLine = createThickLineMesh(P1, Q1, 0.55, COLOR_ACCENT, !this.xray, true);
+            const extLine = createThickLineMesh(P1, Q1, 1.0, COLOR_ACCENT, !this.xray, true);
             extLine.name = 'extLine';
             extLine.renderOrder = 3019;
+            extLine.userData.adaptive = {
+              type: 'rod',
+              worldPoint: new THREE.Vector3().addVectors(P1, Q1).multiplyScalar(0.5),
+              featureLength: extDist,
+              targetPixels: 1.4,
+              maxRatio: 0.025,
+              minWorld: 0.015,
+              maxWorld: 1.0,
+              baseRadius: 1.0
+            };
+            this.updateAdaptiveMesh(extLine);
             group.add(extLine);
           }
         }
@@ -5010,8 +5302,19 @@ export class MeasurementTool {
         }];
       } else {
         // Coplanar faces: connecting rod between P1 and P2
-        const coplanarLine = createThickLineMesh(P1, P2, 0.85, this.getDimensionColor(), !this.xray, true);
+        const coplanarLine = createThickLineMesh(P1, P2, 1.0, dimColor, !this.xray, true);
         coplanarLine.name = 'dimRod';
+        coplanarLine.userData.adaptive = {
+          type: 'rod',
+          worldPoint: new THREE.Vector3().addVectors(P1, P2).multiplyScalar(0.5),
+          featureLength: directDist,
+          targetPixels: 1.8,
+          maxRatio: 0.025,
+          minWorld: 0.015,
+          maxWorld: 1.2,
+          baseRadius: 1.0
+        };
+        this.updateAdaptiveMesh(coplanarLine);
         group.add(coplanarLine);
 
         const mid = new THREE.Vector3().addVectors(P1, P2).multiplyScalar(0.5);
@@ -5027,7 +5330,7 @@ export class MeasurementTool {
       }
     } else {
       // Angled faces: connecting rod between P1 and P2
-      const line = createThickLineMesh(P1, P2, 0.85, this.getDimensionColor(), !this.xray, true);
+      const line = createThickLineMesh(P1, P2, 0.85, dimColor, !this.xray, true);
       line.name = 'dimRod';
       group.add(line);
 
@@ -5050,25 +5353,15 @@ export class MeasurementTool {
    * Prominent visual marker pin for P1 or P2
    */
   renderPointMarker(point, colorHex, labelNumber) {
-    const scale = Math.max(0.6, this.getSnapThreshold(point) * 0.18);
-    const r = 1.0;
-    const geom = new THREE.SphereGeometry(r, 16, 16);
-    const mat = new THREE.MeshBasicMaterial({
-      color: colorHex,
-      depthTest: !this.xray,
-      depthWrite: false,
-      polygonOffset: true,
-      polygonOffsetFactor: -5,
-      polygonOffsetUnits: -5
-    });
-    const sphere = new THREE.Mesh(geom, mat);
-    sphere.position.copy(point);
-    sphere.scale.set(scale, scale, scale);
-    sphere.renderOrder = 3010;
+    const sphere = this.createAdaptiveSphere(point, colorHex, {
+      targetPixels: 4.0,
+      minWorld: 0.03,
+      maxWorld: 2.0
+    }, 3010);
     this.selectionGroup.add(sphere);
 
     // Subtle billboarded outer ring
-    const ringGeom = new THREE.RingGeometry(r * 1.3, r * 1.8, 32);
+    const ringGeom = new THREE.RingGeometry(1.3, 1.8, 32);
     const ringMat = new THREE.MeshBasicMaterial({
       color: colorHex,
       side: THREE.DoubleSide,
@@ -5094,39 +5387,33 @@ export class MeasurementTool {
   renderDimensionLine(p1, p2, labelText) {
     this.visualsGroup.clear();
     const group = new THREE.Group();
+    const dist = p1.distanceTo(p2);
+    const midpoint = new THREE.Vector3().addVectors(p1, p2).multiplyScalar(0.5);
+    const dimColor = this.getDimensionColor();
 
     // 1. Solid dimension rod
-    const line = createThickLineMesh(p1, p2, 0.85, this.getDimensionColor(), !this.xray, true);
+    const line = createThickLineMesh(p1, p2, 1.0, dimColor, !this.xray, true);
+    line.userData.adaptive = {
+      type: 'rod',
+      worldPoint: midpoint.clone(),
+      featureLength: dist,
+      targetPixels: 1.8,
+      maxRatio: 0.025,
+      minWorld: 0.015,
+      maxWorld: 1.2,
+      baseRadius: 1.0
+    };
+    this.updateAdaptiveMesh(line);
     group.add(line);
 
     // 2. End markers (crisp CAD terminal dots)
-    const markerR = 1.25;
-    const markerGeom = new THREE.SphereGeometry(markerR, 16, 16);
-    const markerMat = new THREE.MeshBasicMaterial({
-      color: this.getDimensionColor(),
-      depthTest: !this.xray,
-      depthWrite: false,
-      polygonOffset: true,
-      polygonOffsetFactor: -5,
-      polygonOffsetUnits: -5
-    });
-
-    const m1 = new THREE.Mesh(markerGeom, markerMat);
-    m1.position.copy(p1);
-    m1.userData.isDimensionLine = true;
-    m1.renderOrder = 3026;
-    group.add(m1);
-
-    const m2 = new THREE.Mesh(markerGeom, markerMat);
-    m2.position.copy(p2);
-    m2.userData.isDimensionLine = true;
-    m2.renderOrder = 3026;
-    group.add(m2);
+    const markerOpts = { featureLength: dist, targetPixels: 3.6, maxRatio: 0.075, minWorld: 0.03, maxWorld: 1.8 };
+    group.add(this.createAdaptiveSphere(p1, dimColor, markerOpts, 3026, true));
+    group.add(this.createAdaptiveSphere(p2, dimColor, markerOpts, 3026, true));
 
     this.visualsGroup.add(group);
 
     // 3. Floating 3D Badge at line midpoint
-    const midpoint = new THREE.Vector3().addVectors(p1, p2).multiplyScalar(0.5);
     this.badges = [{
       id: 'measure-main',
       worldPos: midpoint.clone(),
@@ -5139,8 +5426,8 @@ export class MeasurementTool {
 
   /**
    * Evaluates whether a measurement should be visible on screen based on:
-   * 1. Visibility of measured objects in the scene/tree (if a part is hidden or isolated-out, hide the cota)
-   * 2. Section cut clipping plane (if points are in the cut-away/removed part, hide the cota)
+   * 1. Visibility of measured objects in the scene/tree (if a part is hidden or isolated-out, hide the dimension)
+   * 2. Section cut clipping plane (if points are in the cut-away/removed part, hide the dimension)
    */
   isMeasurementVisible(entry) {
     if (!entry) return true;
@@ -5162,30 +5449,33 @@ export class MeasurementTool {
 
       // CAD Faces: If ANY measured face is COMPLETELY cut away, hide measurement.
       // But as long as every measured face has at least one visible part, it remains visible!
-      if (entry.targetFaces && entry.targetFaces.length > 0) {
-        for (let i = 0; i < entry.targetFaces.length; i++) {
-          const face = entry.targetFaces[i];
-          if (!this.isFaceVisibleUnderPlane(face, plane)) {
+      const faces = entry.targetFaces || (entry.faceData ? [entry.faceData] : (entry.face1 || entry.face2 ? [entry.face1, entry.face2].filter(Boolean) : null));
+      if (faces && faces.length > 0) {
+        for (let i = 0; i < faces.length; i++) {
+          const face = faces[i];
+          if (!isFaceVisibleUnderPlane(face, plane)) {
             return false;
           }
         }
       }
 
       // CAD Edges: If ANY measured edge is COMPLETELY cut away, hide measurement.
-      if (entry.targetEdges && entry.targetEdges.length > 0) {
-        for (let i = 0; i < entry.targetEdges.length; i++) {
-          const edge = entry.targetEdges[i];
-          if (!this.isEdgeVisibleUnderPlane(edge, plane)) {
+      const edges = entry.targetEdges || (entry.edgeData ? [entry.edgeData] : (entry.edge1 || entry.edge2 ? [entry.edge1, entry.edge2].filter(Boolean) : null));
+      if (edges && edges.length > 0) {
+        for (let i = 0; i < edges.length; i++) {
+          const edge = edges[i];
+          if (!isEdgeVisibleUnderPlane(edge, plane)) {
             return false;
           }
         }
       }
 
       // CAD Cylinders: If ANY measured cylinder is COMPLETELY cut away, hide measurement.
-      if (entry.targetCylinders && entry.targetCylinders.length > 0) {
-        for (let i = 0; i < entry.targetCylinders.length; i++) {
-          const cyl = entry.targetCylinders[i];
-          if (!this.isCylinderVisibleUnderPlane(cyl, plane)) {
+      const cylinders = entry.targetCylinders || (entry.cylData ? [entry.cylData] : (entry.cyl1 || entry.cyl2 ? [entry.cyl1, entry.cyl2].filter(Boolean) : null));
+      if (cylinders && cylinders.length > 0) {
+        for (let i = 0; i < cylinders.length; i++) {
+          const cyl = cylinders[i];
+          if (!isCylinderVisibleUnderPlane(cyl, plane)) {
             return false;
           }
         }
@@ -5193,13 +5483,13 @@ export class MeasurementTool {
 
       // Pure entity measurements (face-face, edge-edge, cyl-cyl, edge-face, etc.) do NOT
       // check discrete targetPoints because the dimension dynamically anchors to the visible slice.
-      const isEntityToEntity = (entry.targetFaces && entry.targetFaces.length >= 2) ||
-                               (entry.targetEdges && entry.targetEdges.length >= 2) ||
-                               (entry.targetCylinders && entry.targetCylinders.length >= 2) ||
-                               (entry.targetFaces && entry.targetEdges && entry.targetFaces.length > 0 && entry.targetEdges.length > 0) ||
-                               (entry.targetFaces && entry.targetCylinders && entry.targetFaces.length > 0 && entry.targetCylinders.length > 0) ||
-                               (entry.targetEdges && entry.targetCylinders && entry.targetEdges.length > 0 && entry.targetCylinders.length > 0) ||
-                               (entry.type === 'planes' || entry.type === 'planes_angle' || entry.type === 'lines_parallel' || entry.type === 'lines_angle' || entry.type === 'cylinders_distance' || entry.type === 'cylinder_single' || entry.type === 'edge_single' || entry.type === 'edge_cut_single');
+      const isEntityToEntity = (entry.type === 'planes' || entry.type === 'planes_angle' ||
+                                entry.type === 'lines_parallel' || entry.type === 'lines_angle' ||
+                                entry.type === 'cylinders_distance' || entry.type === 'cylinder_single' ||
+                                entry.type === 'edge_single' || entry.type === 'edge_cut_single' ||
+                                entry.type === 'line_plane' || entry.type === 'line_plane_angle' ||
+                                entry.type === 'line_cylinder' ||
+                                entry.type === 'plane_cylinder_distance' || entry.type === 'plane_cylinder_angle');
 
       if (!isEntityToEntity) {
         const points = entry.targetPoints;
@@ -5225,6 +5515,9 @@ export class MeasurementTool {
    * Called every frame from requestAnimationFrame in viewer.js
    */
   update() {
+    // 0. Continuously update scales of 3D adaptive visual elements (rods, spheres, handles)
+    this.updateAdaptiveVisualScales();
+
     // 1. Synchronize visibility of saved measurements and their 3D groups
     if (this.savedMeasurements && this.savedMeasurements.length > 0) {
       for (let i = 0; i < this.savedMeasurements.length; i++) {
@@ -5260,15 +5553,15 @@ export class MeasurementTool {
       }
       if (this.viewer && this.viewer.sectionActive && this.viewer.sectionPlane) {
         if (this.firstSelection.faceData) {
-          if (!this.isFaceVisibleUnderPlane(this.firstSelection.faceData, this.viewer.sectionPlane)) {
+          if (!isFaceVisibleUnderPlane(this.firstSelection.faceData, this.viewer.sectionPlane)) {
             firstVisible = false;
           }
         } else if (this.firstSelection.edgeData) {
-          if (!this.isEdgeVisibleUnderPlane(this.firstSelection.edgeData, this.viewer.sectionPlane)) {
+          if (!isEdgeVisibleUnderPlane(this.firstSelection.edgeData, this.viewer.sectionPlane)) {
             firstVisible = false;
           }
         } else if (this.firstSelection.cylData) {
-          if (!this.isCylinderVisibleUnderPlane(this.firstSelection.cylData, this.viewer.sectionPlane)) {
+          if (!isCylinderVisibleUnderPlane(this.firstSelection.cylData, this.viewer.sectionPlane)) {
             firstVisible = false;
           }
         } else if (firstPt) {
@@ -5303,13 +5596,56 @@ export class MeasurementTool {
 
       let canShow = badge.measureVisible !== false;
 
-      // Check if badge anchor itself is clipped away by cutting plane (only for badges without target CAD entities)
+      // Check if badge anchor or its target CAD entities are clipped away by cutting plane
       if (canShow && this.viewer && this.viewer.sectionActive && this.viewer.sectionPlane) {
+        const plane = this.viewer.sectionPlane;
+
+        // 1. If badge is attached to cylinders, verify all cylinders are at least partially visible
+        if (badge.targetCylinders && badge.targetCylinders.length > 0) {
+          for (let c = 0; c < badge.targetCylinders.length; c++) {
+            if (!isCylinderVisibleUnderPlane(badge.targetCylinders[c], plane)) {
+              canShow = false;
+              break;
+            }
+          }
+        }
+
+        // 2. If badge is attached to faces, verify all faces are at least partially visible
+        if (canShow && badge.targetFaces && badge.targetFaces.length > 0) {
+          for (let f = 0; f < badge.targetFaces.length; f++) {
+            if (!isFaceVisibleUnderPlane(badge.targetFaces[f], plane)) {
+              canShow = false;
+              break;
+            }
+          }
+        }
+
+        // 3. If badge is attached to edges, verify all edges are at least partially visible
+        if (canShow && badge.targetEdges && badge.targetEdges.length > 0) {
+          for (let e = 0; e < badge.targetEdges.length; e++) {
+            if (!isEdgeVisibleUnderPlane(badge.targetEdges[e], plane)) {
+              canShow = false;
+              break;
+            }
+          }
+        }
+
+        // 4. If badge has discrete target points, verify they are in front of plane
+        if (canShow && badge.targetPoints && badge.targetPoints.length > 0) {
+          for (let p = 0; p < badge.targetPoints.length; p++) {
+            if (badge.targetPoints[p] && plane.distanceToPoint(badge.targetPoints[p]) < -0.005) {
+              canShow = false;
+              break;
+            }
+          }
+        }
+
+        // 5. Fallback for badges without CAD entities (pure points or custom positions)
         const hasEntities = (badge.targetFaces && badge.targetFaces.length > 0) ||
                             (badge.targetEdges && badge.targetEdges.length > 0) ||
                             (badge.targetCylinders && badge.targetCylinders.length > 0);
-        if (!hasEntities) {
-          if (this.viewer.sectionPlane.distanceToPoint(badge.worldPos) < -0.005) {
+        if (canShow && !hasEntities) {
+          if (plane.distanceToPoint(badge.worldPos) < -0.005) {
             canShow = false;
           }
         }
@@ -5388,4 +5724,16 @@ export class MeasurementTool {
       });
     }
   }
+}
+
+// Global debug helper for browser console
+if (typeof window !== 'undefined') {
+  window.enableCADDebug = (enabled = true) => {
+    window.__CAD_DEBUG__ = enabled;
+    try {
+      localStorage.setItem('cad_debug', enabled ? 'true' : 'false');
+    } catch (_) {}
+    console.log(`[CAD Measure] Debug logging ${enabled ? 'ENABLED' : 'DISABLED'}`);
+    return enabled;
+  };
 }

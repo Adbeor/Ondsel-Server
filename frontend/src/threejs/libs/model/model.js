@@ -40,7 +40,10 @@ export class Model extends ModelObject3D
 
     findObjectByMeshUuid(uuid) {
         for (let obj of this.objects) {
-            if (obj.object3d.uuid === uuid) {
+            if (obj.object3d && obj.object3d.uuid === uuid) {
+                return obj;
+            }
+            if (obj.meshes && obj.meshes.some(m => m && m.uuid === uuid)) {
                 return obj;
             }
         }

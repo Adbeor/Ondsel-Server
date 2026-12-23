@@ -6,10 +6,12 @@ import { ImporterBrep } from '@/threejs/libs/import/importerbrep';
 import { ImporterObj } from '@/threejs/libs/import/importerobj';
 import { ImporterFcstd } from '@/threejs/libs/import/importerfcstd';
 import { ImporterStep } from '@/threejs/libs/import/importerstep';
+import { ImporterGlb } from '@/threejs/libs/import/importerglb';
 
 export class Importer {
   constructor() {
     this.importers = [
+      new ImporterGlb(),
       new ImporterBrep(),
       new ImporterObj(),
       new ImporterFcstd(),
@@ -26,13 +28,13 @@ export class Importer {
     return path.split('/').pop();
   }
 
-  LoadFile(fileUrl, callback) {
+  LoadFile(fileUrl, callback, onProgress = null) {
     const fileName = this.GetFileNameFromUrl(fileUrl);
     const fileExtension = fileName.split('.').pop().toUpperCase();
     for (let importer of this.importers) {
       if (importer.CanImportExtension(fileExtension)) {
         this.activeImporter = importer;
-        this.activeImporter.LoadFile(fileUrl, callback)
+        this.activeImporter.LoadFile(fileUrl, callback, onProgress);
       }
     }
   }

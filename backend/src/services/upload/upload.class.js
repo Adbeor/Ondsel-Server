@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import fs from 'fs'
+import os from 'os'
 import path from 'path'
 import AWS from 'aws-sdk'
 import Store from 's3-blob-store'
@@ -14,9 +15,14 @@ import { BadRequest } from '@feathersjs/errors'
 import dauria from 'dauria'
 import crypto from 'crypto'
 import { isSiteAdministrator } from '../hooks/administration.js'
+import { logger } from '../../logger.js'
 
-const customerFileNameRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.([0-9a-z]+)$/i;
-const generatedObjRegex = /^[0-9a-fA-F]{24}_generated\.(:?OBJ|BREP|FCSTD)$/;
+// Formerly shipped in env.example; it is public, so it must never be used as a signing key.
+const publishedLocalSignedUrlSecret = 'd4f5g6h7i8j9k0l1m2n3o4p5q6r7s8t9u0v1w2x3y4z5a6b7c8d9e0f1';
+
+const customerFileNameRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.([0-9a-z_]+)$/i;
+const generatedObjRegex = /^[0-9a-fA-F]{24}_generated\.(:?OBJ|BREP|FCSTD|STEP|GLB)$/;
+const hdPartRegex = /^[0-9a-fA-F]{24}_hd_[0-9a-fA-F]{16}\.GLB$/;
 const generatedThumbnailRegex = /^[0-9a-fA-F]{24}_thumbnail\.PNG$/;
 const copiedVersionThumbnailRegex = /^[0-9a-fA-F]{24}_[0-9a-fA-F]{24}_versionthumbnail\.PNG$/;
 const exportedFileRegex = /^[0-9a-fA-F]{24}_export\.(?:fcstd|obj|step|stl)$/i;
@@ -25,7 +31,7 @@ const defaultModelThumbnailRegex = /^public\/default-model_thumbnail\.PNG$/;
 
 const isValidFileName = (fileName, isAdmin = false) => {
   const regexes = [
-    customerFileNameRegex, generatedObjRegex, generatedThumbnailRegex, copiedVersionThumbnailRegex, exportedFileRegex
+    customerFileNameRegex, generatedObjRegex, hdPartRegex, generatedThumbnailRegex, copiedVersionThumbnailRegex, exportedFileRegex
   ];
 
   // Allow branding logo and default model thumbnail regex for admin users only
@@ -36,6 +42,29 @@ const isValidFileName = (fileName, isAdmin = false) => {
   return regexes.some(regex => regex.test(fileName))
 }
 
+// Resolves `fileName` inside the `root` directory. Returns null if the result would escape `root`
+// (e.g. via `../` segments or an absolute path), so client-supplied names can't reach other files.
+// See GHSA-c92p-76pm-5vfq for details.
+export const resolveInsideDirectory = (root, fileName) => {
+  if (typeof fileName !== 'string' || fileName.length === 0 || fileName.includes('\0')) {
+    return null;
+  }
+  const resolvedRoot = path.resolve(root);
+  const filePath = path.resolve(resolvedRoot, fileName);
+  if (!filePath.startsWith(resolvedRoot + path.sep)) {
+    return null;
+  }
+  return filePath;
+}
+
+// True if `fileName` resolves inside uploads/public/, whose files are served without a signed URL.
+// Tests the resolved path, not the name, so `public/../x` is not treated as public.
+// See GHSA-m2v7-275j-qw5m for details.
+export const isPublicUploadFile = (fileName) => {
+  const filePath = resolveInsideDirectory('uploads', fileName);
+  return filePath !== null && filePath.startsWith(path.resolve('uploads', 'public') + path.sep);
+}
+
 class UploadService {
   constructor(options, blobService, s3Client) {
     this.options = options;
@@ -43,11 +72,20 @@ class UploadService {
     this.s3Client = s3Client;
     this.useS3 = options.app.get('useS3'); // Flag to toggle S3 usage
     this.appUrl = options.app.get('backendUrl').replace(/\/$/, '');
-    this.localSignedUrlSecret = options.app.get('localSignedUrlSecret') || crypto.randomBytes(32).toString('hex');
+    let localSignedUrlSecret = options.app.get('localSignedUrlSecret');
+    if (localSignedUrlSecret === publishedLocalSignedUrlSecret) {
+      logger.warn('LOCAL_SIGNED_URL_SECRET is the published example value; ignoring it and using a random secret. Set a unique value.');
+      localSignedUrlSecret = undefined;
+    }
+    this.localSignedUrlSecret = localSignedUrlSecret || crypto.randomBytes(32).toString('hex');
   }
 
   getLocalFilePath(fileName) {
-    return path.join(path.resolve('uploads'), fileName);
+    const filePath = resolveInsideDirectory('uploads', fileName);
+    if (!filePath) {
+      throw new BadRequest('Invalid file name!');
+    }
+    return filePath;
   }
 
   getPublicUrl(fileName, bucket) {
@@ -198,11 +236,37 @@ class UploadService {
     }
 
     if (this.useS3) {
+      if (!data.uri && data._tempFilePath) {
+        const buf = await fs.promises.readFile(data._tempFilePath);
+        data.uri = dauria.getBase64DataURI(buf, data._mimetype || 'application/octet-stream');
+        await fs.promises.unlink(data._tempFilePath).catch(() => {});
+        delete data._tempFilePath;
+        delete data._mimetype;
+      }
       return await this.blobService.create(data, params);
     } else {
       const filePath = this.getLocalFilePath(data.id);
+      if (data._tempFilePath) {
+        try {
+          const stat = await fs.promises.stat(data._tempFilePath);
+          try {
+            await fs.promises.rename(data._tempFilePath, filePath);
+          } catch (err) {
+            if (err && err.code === 'EXDEV') {
+              await fs.promises.copyFile(data._tempFilePath, filePath);
+              await fs.promises.unlink(data._tempFilePath).catch(() => {});
+            } else {
+              throw err;
+            }
+          }
+          return { id: data.id, size: stat.size };
+        } catch (err) {
+          await fs.promises.unlink(data._tempFilePath).catch(() => {});
+          throw err;
+        }
+      }
       const buffer = dauria.parseDataURI(data.uri).buffer;
-      fs.writeFileSync(filePath, buffer);
+      await fs.promises.writeFile(filePath, buffer);
       return { id: data.id, size: buffer.length };
     }
   }
@@ -323,4 +387,21 @@ export const getUploadService = function(app){
 }
 
 
-export const multipartMiddleware = multer();
+const tempUploadDir = path.join(os.tmpdir(), 'lens-uploads');
+fs.mkdirSync(tempUploadDir, { recursive: true });
+
+export const multipartMiddleware = multer({
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => {
+      fs.mkdirSync(tempUploadDir, { recursive: true });
+      cb(null, tempUploadDir);
+    },
+    filename: (_req, file, cb) => {
+      const safeExt = path.extname(file.originalname || '').slice(0, 16);
+      cb(null, `${Date.now()}-${crypto.randomBytes(8).toString('hex')}${safeExt}`);
+    }
+  }),
+  limits: {
+    fileSize: 2 * 1024 * 1024 * 1024, // 2 GB max upload size
+  },
+});

@@ -1,5 +1,6 @@
 <!--
 SPDX-FileCopyrightText: 2024 Ondsel <development@ondsel.com>
+SPDX-FileCopyrightText: 2026 Amritpal Singh <amrit3701@gmail.com>
 
 SPDX-License-Identifier: AGPL-3.0-or-later
 -->
@@ -13,6 +14,13 @@ SPDX-License-Identifier: AGPL-3.0-or-later
         location="start"
       >Open a file</v-tooltip>
     </v-btn> -->
+    <v-btn icon flat :color="isTreeOpen ? 'primary' : undefined" :variant="isTreeOpen ? 'tonal' : 'text'" @click="isTreeOpen = !isTreeOpen">
+      <v-icon :color="isTreeOpen ? 'primary' : 'on-surface'">mdi-file-tree</v-icon>
+      <v-tooltip
+        activator="parent"
+        location="start"
+      >{{ isTreeOpen ? 'Hide Model Tree' : 'Show Model Tree' }}</v-tooltip>
+    </v-btn>
     <v-btn icon flat @click="modelInfoDrawerClicked">
       <v-icon>mdi-information-outline</v-icon>
       <v-tooltip
@@ -20,7 +28,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
         location="start"
       >Get Info</v-tooltip>
     </v-btn>
-    <v-btn icon flat @click="fitModelToScreen">
+    <v-btn icon flat :disabled="activeViewer !== '3d'" @click="fitModelToScreen">
       <v-icon>mdi-crop-free</v-icon>
       <v-tooltip
         activator="parent"
@@ -32,16 +40,23 @@ SPDX-License-Identifier: AGPL-3.0-or-later
       <v-tooltip
         activator="parent"
         location="start"
-      >Análisis de sección / Cortes 3D</v-tooltip>
+      >Section Analysis / 3D Cross-Sections</v-tooltip>
     </v-btn>
     <v-btn icon flat :color="isMeasureActive ? 'primary' : undefined" :variant="isMeasureActive ? 'tonal' : 'text'" @click="toggleMeasurementTool">
       <v-icon :color="isMeasureActive ? 'primary' : 'on-surface'">mdi-ruler-square</v-icon>
       <v-tooltip
         activator="parent"
         location="start"
-      >Medición CAD (Planos, Radios, Líneas)</v-tooltip>
+      >CAD Measurement (Planes, Radii, Edges)</v-tooltip>
     </v-btn>
-    <v-btn icon flat @click="openAttributeViewer">
+    <v-btn v-if="showKicanvasToggle" icon flat @click="toggleViewer">
+      <v-icon>{{ activeViewer === 'kicanvas' ? 'mdi-cube-outline' : 'mdi-chip' }}</v-icon>
+      <v-tooltip
+        activator="parent"
+        location="start"
+      >{{ activeViewer === 'kicanvas' ? 'Show 3D model' : 'Show board in KiCanvas' }}</v-tooltip>
+    </v-btn>
+    <v-btn v-if="showAttributeViewerButton" icon flat @click="openAttributeViewer">
       <v-icon>mdi-view-list</v-icon>
       <v-tooltip
         activator="parent"
@@ -62,7 +77,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
         location="start"
       >Export model</v-tooltip>
     </v-btn>
-    <v-btn icon flat :disabled="!user" @click="uploadThumbnail(true)">
+    <v-btn icon flat :disabled="!user || activeViewer !== '3d'" @click="uploadThumbnail(true)">
       <v-icon>mdi-camera</v-icon>
       <v-tooltip
         activator="parent"
@@ -85,8 +100,18 @@ SPDX-License-Identifier: AGPL-3.0-or-later
       >Open model in {{ siteConfig?.desktopApp?.name }} desktop app</v-tooltip>
     </v-btn> -->
   </v-navigation-drawer>
-  <ModelViewer ref="modelViewer" @model:loaded="modelLoaded" @object:clicked="objectClicked" @section:changed="val => isSectionActive = val" @measure:changed="val => isMeasureActive = val"/>
-  <ObjectsListView ref="objectListView" :model="model" @select-given-object="objectSelected" />
+  <div v-show="activeViewer === '3d' || !isKicanvasLoaded" class="fill-height w-100" style="position: relative;">
+    <ModelViewer ref="modelViewer" :model-id="model?._id || ''" :hd-part-urls="model?.hdPartUrls || {}" @model:loaded="modelLoaded" @object:clicked="objectClicked" @section:changed="val => isSectionActive = val" @measure:changed="val => isMeasureActive = val" @export:requested="openExportModelDialog" @load:progress="onLoadProgress"/>
+    <ObjectsListView ref="objectListView" v-model="isTreeOpen" :model="model" @select-given-object="objectSelected" />
+  </div>
+  <KicanvasViewer v-if="activeViewer === 'kicanvas'" :files="model.kicadProjectFiles" @loaded="isKicanvasLoaded = true" />
+  <ModelWarnings
+    v-if="model"
+    :warnings="model.generationWarnings"
+    :can-recompute="model.haveWriteAccess"
+    :recomputing="isRecomputing"
+    @recompute="recomputeModel"
+  />
   <div class="text-center">
     <v-dialog
       v-model="dialog"
@@ -134,7 +159,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
               class="text-left"
               v-else-if="error === 'InvalidFileType'"
             >
-              <span>Only *.FCStd, *.STEP/STP and *.OBJ files accepted.</span>
+              <span>Only *.FCStd, *.STEP/STP, *.OBJ{{ kicadEnabled ? ', *.kicad_pcb' : '' }} files accepted.</span>
             </v-alert>
             <v-alert
               variant="outlined"
@@ -180,12 +205,13 @@ SPDX-License-Identifier: AGPL-3.0-or-later
                   </v-row>
                   <v-row>
                     <v-progress-linear model-value="100" v-if="isModelLoaded || model.latestLogErrorIdForObjGenerationCommand || error || model.errorMsg"></v-progress-linear>
+                    <v-progress-linear v-else-if="loadProgressPercent !== null" :model-value="loadProgressPercent" color="primary"></v-progress-linear>
                     <v-progress-linear indeterminate v-else></v-progress-linear>
                   </v-row>
                   <v-row>
                     <div class="text-caption" v-if="uploadInProgress">File uploading...</div>
                     <div class="text-caption" v-else-if="model.isObjGenerationInProgress && !model.latestLogErrorIdForObjGenerationCommand">Creating Mesh...</div>
-                    <div class="text-caption" v-else-if="model.isObjGenerated && !isModelLoaded">Mesh generated, loading...</div>
+                    <div class="text-caption" v-else-if="model.isObjGenerated && !isModelLoaded">{{ loadStatusDetail || 'Mesh generated, loading...' }}</div>
                     <div class="text-caption" v-else-if="isModelLoaded || model.latestLogErrorIdForObjGenerationCommand">Loaded</div>
                   </v-row>
                 </v-container>
@@ -198,7 +224,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
                 <div class="text-h6 mt-6">
                   <v-icon icon="mdi-cloud-upload"></v-icon> Drag file to upload or <v-btn id="dropzone-click-target">BROWSE</v-btn>
                 </div>
-                <div class="text-caption mt-2 mb-6">Allowed extensions: FCSTD, STEP, STP, OBJ</div>
+                <div class="text-caption mt-2 mb-6">Allowed extensions: FCSTD, STEP, STP, OBJ{{ kicadEnabled ? ', KICAD_PCB' : '' }}</div>
                 <div class="d-flex justify-center">
                   <div>
                     <v-checkbox
@@ -241,6 +267,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
       :is-active="isExportModelDialogActive"
       :model="model"
       :organization-constraints="organization.constraint"
+      :viewer="viewer"
       ref="exportModelDialog"
     />
     <v-navigation-drawer
@@ -277,6 +304,8 @@ import AttributeViewer from '@/components/AttributeViewer';
 import ExportModelDialog from '@/components/ExportModelDialog';
 import MangeSharedModels from '@/components/MangeSharedModels';
 import ModelInfo from '@/components/ModelInfo.vue';
+import ModelWarnings from '@/components/ModelWarnings.vue';
+import KicanvasViewer from '@/components/KicanvasViewer.vue';
 import ObjectsListView from '@/components/ObjectsListView.vue';
 import openDesktopAppMixin from '@/mixins/openDesktopAppMixin';
 import LaunchDesktopAppDialog from '@/components/LaunchDesktopAppDialog.vue';
@@ -292,6 +321,8 @@ export default {
     ModelViewer,
     ExportModelDialog,
     ModelInfo,
+    ModelWarnings,
+    KicanvasViewer,
     ObjectsListView,
     LaunchDesktopAppDialog,
     RunScriptPanel,
@@ -308,6 +339,9 @@ export default {
     isReloadingOBJ: false,
     isSectionActive: false,
     isMeasureActive: false,
+    isTreeOpen: true,
+    loadProgressPercent: null,
+    loadStatusDetail: '',
     error: '',
     manageSharedModelsDrawer: false,
     isDrawerOpen: false,
@@ -315,6 +349,9 @@ export default {
     runScriptDrawerWidth: 650,
     generatePublicLinkValue: null,
     viewer: null,
+    activeViewer: '3d',
+    isKicanvasLoaded: false,
+    isRecomputing: false,
   }),
   mounted() {
     new Dropzone(this.$refs.dropzone, this.dropzoneOptions);
@@ -323,15 +360,33 @@ export default {
     const modelId = this.$route.params.id;
     if (modelId) {
       try {
-        this.model = await Model.get(modelId, {query: {'isSharedModel': false}});
-        let query = {};
-        if (!this.user || this.model && !this.model.haveWriteAccess) {
-          query = { publicInfo: 'true' };
+        let query = { 'isSharedModel': false };
+        if (!this.user) {
+          query.publicInfo = 'true';
         }
-        await Workspace.get(this.model.file.workspace._id, { query: query });
-        await Organization.get(this.workspace.organizationId, { query: query });
+        this.model = await Model.get(modelId, { query });
+        let refQuery = {};
+        if (!this.user || (this.model && !this.model.haveWriteAccess)) {
+          refQuery = { publicInfo: 'true' };
+        }
+        if (this.model?.file?.workspace?._id) {
+          await Workspace.get(this.model.file.workspace._id, { query: refQuery });
+          if (this.workspace?.organizationId) {
+            await Organization.get(this.workspace.organizationId, { query: refQuery });
+          }
+        }
       } catch (error) {
-        this.error = 'NotFound';
+        try {
+          this.model = await Model.get(modelId, { query: { 'isSharedModel': false, publicInfo: 'true' } });
+          if (this.model?.file?.workspace?._id) {
+            await Workspace.get(this.model.file.workspace._id, { query: { publicInfo: 'true' } });
+            if (this.workspace?.organizationId) {
+              await Organization.get(this.workspace.organizationId, { query: { publicInfo: 'true' } });
+            }
+          }
+        } catch (fallbackError) {
+          this.error = 'NotFound';
+        }
       }
       if (this.model && !this.model.errorMsg && !this.model.objUrl && !this.model.isThumbnailGenerated) {
         await this.model.patch({
@@ -339,7 +394,7 @@ export default {
             shouldStartObjGeneration: true,
             uniqueFileName: this.model.uniqueFileName,
           }
-        })
+        });
       }
     }
   },
@@ -348,6 +403,11 @@ export default {
     ...mapGetters('auth', ['isAuthenticated']),
     ...mapGetters('app', ['siteConfig']),
     canHaveWriteAccess: vm => vm.workspace ? vm.workspace.haveWriteAccess : false,
+    kicadEnabled: vm => !!vm.siteConfig?.kicad?.enabled,
+    showKicanvasToggle: vm => vm.isKicadModel,
+    isKicadModel: vm => !!vm.model?.kicadProjectFiles?.length,
+    hasAttributes: vm => Object.keys(vm.model?.attributes || {}).length > 0,
+    showAttributeViewerButton: vm => vm.hasAttributes || !vm.isKicadModel,
     workspace: vm => vm.model && vm.model.file && Workspace.getFromStore(vm.model.file.workspace._id),
     organization: vm => vm.workspace && Organization.getFromStore(vm.workspace.organizationId),
     dropzoneOptions() {
@@ -363,7 +423,7 @@ export default {
           Authorization: vm.accessToken,
         },
         previewTemplate: vm.template(),
-        acceptedFiles: '.OBJ,.FCSTD,.STEP,.STP',
+        acceptedFiles: '.OBJ,.FCSTD,.STEP,.STP' + (vm.kicadEnabled ? ',.kicad_pcb' : ''),
         clickable: '#dropzone-click-target',
         renameFile: file => `${uuidv4()}.${file.name.split('.').pop()}`,
         init() {
@@ -468,11 +528,17 @@ export default {
         this.$refs.modelViewer.toggleMeasurement();
       }
     },
+    toggleViewer() {
+      this.activeViewer = this.activeViewer === '3d' ? 'kicanvas' : '3d';
+      this.isKicanvasLoaded = false;
+    },
     openAttributeViewer() {
       this.$refs.attributeViewer.$data.dialog = true;
     },
     openExportModelDialog() {
-      this.$refs.exportModelDialog.$data.dialog = true;
+      if (this.$refs.exportModelDialog) {
+        this.$refs.exportModelDialog.$data.dialog = true;
+      }
     },
     template() {
       return `<div class="dz-preview dz-file-preview" style="display: none;">
@@ -569,6 +635,15 @@ export default {
       window.addEventListener('mousemove', onMove);
       window.addEventListener('mouseup', onUp);
     },
+    onLoadProgress(progress) {
+      if (!progress) return;
+      if (typeof progress.percent === 'number') {
+        this.loadProgressPercent = progress.percent;
+      }
+      if (progress.detail) {
+        this.loadStatusDetail = progress.detail;
+      }
+    },
     modelLoaded(viewer) {
       if (this.isReloadingOBJ) {
         this.$refs.attributeViewer.$data.dialog = false;
@@ -593,7 +668,8 @@ export default {
       this.viewer.selectGivenObject(object3d);
     },
     recomputeModel() {
-      if (this.model) {
+      if (this.model && !this.isRecomputing) {
+        this.isRecomputing = true;
         this.model.patch({
           data: {
             latestLogErrorIdForObjGenerationCommand: null,
@@ -601,7 +677,9 @@ export default {
             shouldStartObjGeneration: true,
             uniqueFileName: this.model.uniqueFileName,
           }
-        })
+        }).catch(() => {
+          this.isRecomputing = false;
+        });
       }
     },
     getDesktopAppUrl(model) {
@@ -612,14 +690,26 @@ export default {
     }
   },
   watch: {
-    'model.isObjGenerated'(v) {
-      if (v && !this.model.isObjGenerationInProgress) {
-        if (this.isReloadingOBJ) {
-          this.$refs.modelViewer.reloadOBJ(this.model.objUrl);
-        } else {
-          this.$refs.modelViewer.init(this.model.objUrl);
-        }
+    'model.isObjGenerationInProgress'(inProgress, wasInProgress) {
+      if (wasInProgress && !inProgress && this.isRecomputing) {
+        window.location.reload();
       }
+    },
+    'model.isObjGenerated': {
+      handler(v) {
+        if (v && !this.model?.isObjGenerationInProgress) {
+          this.$nextTick(() => {
+            if (this.$refs.modelViewer && this.model?.objUrl) {
+              if (this.isReloadingOBJ) {
+                this.$refs.modelViewer.reloadOBJ(this.model.objUrl);
+              } else {
+                this.$refs.modelViewer.init(this.model.objUrl);
+              }
+            }
+          });
+        }
+      },
+      immediate: true
     },
   }
 }

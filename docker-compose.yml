@@ -5,6 +5,8 @@
 services:
   mongodb:
     image: mongo:8.0.23
+    environment:
+      GLIBC_TUNABLES: "glibc.pthread.rseq=1"
     ports:
       - "${EXPOSE_DB_PORT:-27018}:27017"
     volumes:
@@ -19,6 +21,7 @@ services:
       - "${PORT:-3030}:${PORT:-3030}"
     environment:
       - HOSTNAME=${HOSTNAME:-localhost}
+      - KICAD_ENABLED=${KICAD_ENABLED:-true}
       - PORT=${PORT:-3030}
       - DB_URL=mongodb://mongodb:27017/backend-db
       - FRONTEND_URL=${FRONTEND_URL:-http://localhost:3000}
@@ -39,6 +42,8 @@ services:
       - DEFAULT_ADMIN_PASSWORD
       - DEFAULT_ADMIN_NAME
       - LOCAL_SIGNED_URL_SECRET
+      - FEATHERS_SECRET=${FEATHERS_SECRET:?FEATHERS_SECRET must be set in .env (see env.example)}
+      - CLIENT_URL=${FRONTEND_URL:-http://localhost:3000}
     volumes:
       - uploads_data:/app/uploads
     depends_on:
@@ -51,8 +56,8 @@ services:
       dockerfile: Dockerfile
       args:
         - VITE_APP_API_URL=${VITE_APP_API_URL:-http://localhost:3030/}
-        - VITE_MATOMO_URL=${VITE_MATOMO_URL:-http://localhost:7000}
-        - VITE_MATOMO_SITE=${VITE_MATOMO_SITE:-1}
+        - VITE_MATOMO_URL=${VITE_MATOMO_URL:-}
+        - VITE_MATOMO_SITE=${VITE_MATOMO_SITE:-}
         - VITE_STRIPE_PURCHASE_PEER_URL
     environment:
       - VITE_APP_API_URL
@@ -81,6 +86,19 @@ services:
       - backend
       - fc-worker-redis
 
+  kicad-3dmodels:
+    image: lens-fc-worker-celery
+    build:
+      context: ./FC-Worker
+      dockerfile: Dockerfile.celery
+    command: ["sh", "scripts/fetch-kicad-3dmodels.sh", "/usr/share/kicad/3dmodels"]
+    environment:
+      - KICAD_ENABLED=${KICAD_ENABLED:-true}
+      - KICAD_3D_REF
+    restart: "no"
+    volumes:
+      - ${KICAD_3DMODELS_VOLUME:-kicad_3dmodels}:/usr/share/kicad/3dmodels
+
   fc-worker-celery:
     image: lens-fc-worker-celery
     build:
@@ -90,12 +108,19 @@ services:
       - REDIS_HOST=fc-worker-redis
       - REDIS_PORT=6379
       - BACKEND_URL=${BACKEND_URL:-http://localhost:3030}
+      - KICAD_3D_LIBRARIES=/usr/share/kicad/3dmodels
+    volumes:
+      - ${KICAD_3DMODELS_VOLUME:-kicad_3dmodels}:/usr/share/kicad/3dmodels
     # bubblewrap (RUN_CODE_SNIPPET sandbox) needs CAP_SYS_ADMIN + writable cgroup.
     privileged: true
     network_mode: "service:backend"
     depends_on:
-      - backend
-      - fc-worker-redis
+      backend:
+        condition: service_started
+      fc-worker-redis:
+        condition: service_started
+      kicad-3dmodels:
+        condition: service_completed_successfully
 
   matomo-db:
     profiles:
@@ -141,3 +166,5 @@ volumes:
     name: matomo_db
   matomo_data:
     name: matomo_data
+  kicad_3dmodels:
+    name: kicad_3dmodels
