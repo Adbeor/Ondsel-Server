@@ -221,6 +221,7 @@ SPDX-License-Identifier: AGPL-3.0-or-later
       <v-menu
         v-model="displayMenuOpen"
         location="top start"
+        :close-on-content-click="false"
         transition="slide-y-reverse-transition"
       >
         <template v-slot:activator="{ props }">
@@ -296,6 +297,24 @@ SPDX-License-Identifier: AGPL-3.0-or-later
               <v-list-item-subtitle class="text-caption">Solo contornos y bordes CAD</v-list-item-subtitle>
             </v-list-item>
           </v-list>
+
+          <v-divider class="my-1" />
+          <div class="px-3 py-1 d-flex align-center justify-space-between" style="cursor: pointer;" @click="toggleShowAxes">
+            <div class="d-flex align-center">
+              <v-icon size="small" class="mr-2" :color="showAxes ? 'primary' : 'medium-emphasis'">mdi-axis-arrow</v-icon>
+              <div>
+                <div class="text-caption font-weight-medium">Ejes de coordenadas (Origen)</div>
+                <div class="text-caption text-medium-emphasis" style="font-size: 11px;">Mostrar ejes X / Y / Z</div>
+              </div>
+            </div>
+            <v-switch
+              :model-value="showAxes"
+              color="primary"
+              density="compact"
+              hide-details
+              @click.stop="toggleShowAxes"
+            />
+          </div>
         </v-card>
       </v-menu>
 
@@ -1495,6 +1514,7 @@ export default {
       const stored = localStorage.getItem('ondsel_display_mode');
       return (stored === 'flatlines' || stored === 'shaded' || stored === 'wireframe') ? stored : 'flatlines';
     })(),
+    showAxes: (typeof localStorage === 'undefined' || localStorage.getItem('ondsel_show_axes') !== 'false'),
     displayMenuOpen: false,
     measurePanelPos: { x: null, y: null },
     sectionPanelPos: { x: null, y: null },
@@ -1757,6 +1777,9 @@ export default {
       if (typeof this.viewer.setDisplayMode === 'function') {
         this.viewer.setDisplayMode(this.displayMode);
       }
+      if (typeof this.viewer.setShowAxes === 'function') {
+        this.viewer.setShowAxes(this.showAxes);
+      }
       this.viewport3d.appendChild(this.viewer.renderer.domElement);
     },
 
@@ -1917,6 +1940,17 @@ export default {
         this.viewer.setDisplayMode(mode);
       }
       this.showSnackbar(`Visualización: ${this.displayModeTitle}`);
+    },
+
+    toggleShowAxes() {
+      this.showAxes = !this.showAxes;
+      try {
+        localStorage.setItem('ondsel_show_axes', this.showAxes ? 'true' : 'false');
+      } catch (_) {}
+      if (this.viewer && typeof this.viewer.setShowAxes === 'function') {
+        this.viewer.setShowAxes(this.showAxes);
+      }
+      this.showSnackbar(this.showAxes ? 'Ejes de coordenadas: Visibles' : 'Ejes de coordenadas: Ocultos');
     },
 
     toggleMeasurement() {

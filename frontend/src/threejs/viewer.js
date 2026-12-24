@@ -367,6 +367,13 @@ export class Viewer {
         this.displayMode = savedDisp;
       }
     } catch (_) {}
+    this.showAxes = true;
+    try {
+      const savedAxes = localStorage.getItem('ondsel_show_axes');
+      if (savedAxes !== null) {
+        this.showAxes = (savedAxes === 'true');
+      }
+    } catch (_) {}
     this._isDarkTheme = false;
     this._edgeGeomCache = new Map();
     this._edgeBuildGen = 0;
@@ -1222,8 +1229,19 @@ export class Viewer {
     const maxSize = Math.max(size.x * 2, size.y * 2, size.z * 2);
 
     this.axisHelper = new THREE.AxesHelper( maxSize );
+    this.axisHelper.visible = this.showAxes !== false;
     if (ViewerConfig.showAxisHelper) {
       this.scene.add(this.axisHelper);
+    }
+  }
+
+  setShowAxes(visible) {
+    this.showAxes = !!visible;
+    try {
+      localStorage.setItem('ondsel_show_axes', this.showAxes ? 'true' : 'false');
+    } catch (_) {}
+    if (this.axisHelper) {
+      this.axisHelper.visible = this.showAxes;
     }
   }
 
